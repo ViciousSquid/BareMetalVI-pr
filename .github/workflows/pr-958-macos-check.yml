@@ -15,11 +15,11 @@ env:
 
 jobs:
   mac:
-    # macOS arm64 runners are short on capacity: try several, whichever is acquired reports.
+    # macOS arm64 runners are short on capacity; the build is arm64 only (#196).
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-14, macos-15-intel]
+        os: [macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
