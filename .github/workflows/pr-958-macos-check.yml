@@ -15,7 +15,12 @@ env:
 
 jobs:
   mac:
-    runs-on: macos-15
+    # macOS arm64 runners are short on capacity: try several, whichever is acquired reports.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-14, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,7 +30,7 @@ jobs:
           echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test-mac
+          shared-key: test-mac-${{ matrix.os }}
           save-if: false
       - name: Clippy, macOS target
         run: sh tools/macos/clippy-macos.sh -p baremetal
