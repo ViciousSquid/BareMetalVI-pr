@@ -1,0 +1,39 @@
+name: PR 958 macOS check
+
+# Throwaway: builds and tests the #958 review fix on a macOS runner. Not for upstream.
+on:
+  push:
+    branches: [vicioussquid/pr-958-macos-check]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TOOLCHAIN: "1.98.1"
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-mac
+          save-if: false
+      - name: Clippy, macOS target
+        run: sh tools/macos/clippy-macos.sh -p baremetal
+      - name: Window tests (BAREMETAL_MOUSE unset)
+        if: ${{ !cancelled() }}
+        run: "cargo test --locked -p baremetal window:: -- --test-threads=1"
+      - name: Window tests (BAREMETAL_MOUSE=1, exercises F12)
+        if: ${{ !cancelled() }}
+        env:
+          BAREMETAL_MOUSE: "1"
+        run: "cargo test --locked -p baremetal window:: -- --test-threads=1"
