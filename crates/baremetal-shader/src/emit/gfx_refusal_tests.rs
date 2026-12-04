@@ -339,8 +339,8 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         native: &native, p: &p, st: &st, io: &io, res: &res,
         inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
-        wave32_host: false, zero_copy_memory: true, view_marks: false,
-        rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+        wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false,
+        rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
     }).unwrap();
     super::HostShader {
         stage: HwStage::Cs, dxil: l.dxil, splits: l.splits, table_entries: l.table_entries,
@@ -427,10 +427,12 @@ fn lower_ps(
         narrow_waves: false,
         wave32_host,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -471,10 +473,12 @@ fn lower_vs(
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     }, true)
 }
 
@@ -1226,6 +1230,64 @@ fn a_stale_descriptor_dword_round_nested_loops_or_with_an_undefined_lane_stays_r
     }
 }
 
+/// A 32-lane program samples with a sampler from the sampler heap (`s[24:27]`), then in an if on
+/// a run-time value the whole wave shares reuses one of the sampler's registers for a compare's
+/// lane mask, joins it with what the skip edge leaves there (the sampler's dword) and spills the
+/// join to a VGPR lane, read back as a mask: the world compute programs' shape (#102). No table
+/// holds a sampler's console words, and HLSL cannot read a sampler's bits as a number, so on the
+/// skip edge the mask is undefined: dword 3 there brings 0 and the program translates. Dword 2
+/// (`s26`) is not served yet and stays refused, by name.
+#[test]
+fn a_samplers_dword_3_a_mask_join_finds_on_an_edge_brings_0() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |r: u32| {
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV the result goes to)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (the resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (the sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+            0xBF85_0002, // s_cbranch_scc1 JOIN
+            0xD4C4_0000 | r,
+            0x0002_0088, // v_cmp_gt_u32 s<r>, 8, v0
+            0xD761_0003, // JOIN:
+            0x0001_0000 | r, // v_writelane_b32 v3, s<r>, 0
+            0xD760_001D,
+            0x0001_0103, // v_readlane_b32 s29, v3, 0
+            0xD501_0002,
+            0x0075_E480, // v_cndmask_b32 v2, 0, 1.0, s29
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0604_0504, // v_add_f32 v2, v4, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        // A raw UAV at table dword 0; the heaps (s6, s7) are found from their loads.
+        let part = fspx(&bytes_of(&code), 8 << 1, [32, 1, 1], true, &[fspx_resource(3, 3, 0, 0, 4, 0)]);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    // The host's options: 32-lane waves, as in the sweep.
+    let options = Options { wave32_host: true, ..Default::default() };
+    let made = translate_with(&program(27), options);
+    assert!(made.is_ok(), "{:?}", made.err());
+    let err = translate_with(&program(26), options).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[2]),
+        "{err:?}"
+    );
+}
+
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
 /// buffer's address, stride, record count and type word and an image's size fields and give every
 /// other field as 0: a program that can see a bit of those is refused naming the field, and one
@@ -1631,8 +1693,8 @@ fn descriptor_words_at_an_index_translate() {
             native: &native, p: &p, st: &st, io: &io, res: &res,
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
-            wave32_host: false, zero_copy_memory: false, view_marks: false,
-            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+            wave32_host: false, zero_copy_memory: false, volume_uav_range: false, view_marks: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
         })
         .unwrap_or_else(|e| panic!("{label}: lower: {e:?}"));
         assert!(l.view_addresses, "{label}");
@@ -1722,8 +1784,8 @@ fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
             native: &native, p: &p, st: &st, io: &io, res: &res,
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
-            wave32_host: false, zero_copy_memory: true, view_marks: false,
-            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+            wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
         })
     };
     let l = lowered(program(&indexed(5), DWORD, 8, &[])).expect("a record count read per lane from the heap translates");
@@ -2784,10 +2846,12 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -3244,10 +3308,12 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: computed,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -3337,10 +3403,12 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -3675,6 +3743,50 @@ fn a_cross_lane_operation_outside_compute_says_which_and_where() {
     }
 }
 
+/// `BAREMETAL_SHADER_OPT` bit 128: a constant quad permutation in a pixel program (DPP
+/// `quad_perm`, `ds_swizzle_b32`'s quad mode) is one quad operation where it is the identity, a
+/// broadcast or a swap, and four `QuadReadLaneAt`s as before where it is not; without the bit,
+/// always four.
+#[test]
+fn a_quad_swap_in_a_pixel_program_is_one_quad_operation_with_the_bit() {
+    const MRT0: [u32; 2] = [0xF800_180F, 0x0101_0101]; // exp mrt0 v1, v1, v1, v1 done vm
+    const END: u32 = 0xBF81_0000; // s_endpgm
+    // v_mov_b32_dpp v1, v0 quad_perm:<pattern>
+    let dpp = |pattern: u32| vec![0x7E02_02FA, 0xFF00_0000 | pattern << 8];
+    // ds_swizzle_b32 v1, v0 offset:<offset>; s_waitcnt lgkmcnt(0)
+    let swizzle = |offset: u32| vec![0xD8D4_0000 | offset, 0x0100_0000, 0xBF8C_C07F];
+    let calls = |op: &[u32], bits: u32| {
+        let code = [op, &MRT0[..], &[END]].concat();
+        super::lower::SHADER_OPT_BITS.set(Some(bits));
+        let lowered = lower_ps(&code, false, vec![], vec![], 0, 0, vec![], false);
+        super::lower::SHADER_OPT_BITS.set(None);
+        let lowered = lowered.unwrap_or_else(|e| panic!("{op:x?}: {e}"));
+        lowered
+            .quad_calls
+            .iter()
+            .map(|(name, args)| (name.clone(), args.get(2).copied().flatten()))
+            .collect::<Vec<_>>()
+    };
+    let lane_at = |n: i64| ("dx.op.quadReadLaneAt.i32".to_string(), Some(n));
+    let across = |k: i64| ("dx.op.quadOp.i32".to_string(), Some(k));
+    for (op, want) in [
+        (dpp(0xB1), vec![across(0)]),        // [1,0,3,2]
+        (dpp(0x4E), vec![across(1)]),        // [2,3,0,1]
+        (dpp(0x1B), vec![across(2)]),        // [3,2,1,0]
+        (dpp(0xAA), vec![lane_at(2)]),       // [2,2,2,2]
+        (dpp(0xE4), vec![]),                 // [0,1,2,3]
+        (swizzle(0x80B1), vec![across(0)]),  // quad mode [1,0,3,2]
+        (swizzle(0x041F), vec![across(0)]),  // bit-mask mode: lane XOR 1
+    ] {
+        let four: Vec<_> = (0..4).map(lane_at).collect();
+        assert_eq!(calls(&op, 0), four, "{op:x?} without the bit");
+        assert_eq!(calls(&op, 128), want, "{op:x?} with the bit");
+    }
+    // [1,1,3,3] has no quad form: four reads with the bit too.
+    let four: Vec<_> = (0..4).map(lane_at).collect();
+    assert_eq!(calls(&dpp(0xF5), 128), four);
+}
+
 /// A pixel program reads back an SGPR spilled to lane 3 on two paths into a join. At 57b7ebd
 /// this counted as "a cross-lane operation outside compute: v_readlane_b32 of a constant lane";
 /// since `Lower::spill_slot` (269e7d5) it is a phi of the spilled SGPRs, in a pixel program too.
@@ -3914,6 +4026,25 @@ fn emit_cs_by(
     lds: bool,
     fast: bool,
 ) -> Result<super::HostShader, ShaderError> {
+    with_cs(words, wave64, threads, lds, |c, native, p, st, io, res, options| {
+        if fast {
+            return super::emit_fast(c, native, p, st, io, res, options, None, super::MeshFit::default());
+        }
+        super::emit_with(c, native, p, st, io, res, options)
+    })
+}
+
+/// `f` of [`emit_cs`]'s program of `threads` lanes, its parts and the options of a 32-lane host.
+#[allow(clippy::type_complexity)]
+fn with_cs<R>(
+    words: &[u32],
+    wave64: bool,
+    threads: u32,
+    lds: bool,
+    f: impl FnOnce(
+        &Container, &NativeProgram, &ir::Program, &structure::Structured, &io::Io, &resource::Resources, Options,
+    ) -> Result<R, ShaderError>,
+) -> Result<R, ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -3934,10 +4065,94 @@ fn emit_cs_by(
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty)?;
     let options = Options { wave32_host: true, ..Options::default() };
-    if fast {
-        return super::emit_fast(&c, &native, &p, &st, &io, &res, options, None, super::MeshFit::default());
+    f(&c, &native, &p, &st, &io, &res, options)
+}
+
+/// Each lane writes its id to LDS at `4 * id` and stores the word at `4 * id + 4`: in a group of
+/// one console wave on a 32-lane host, lane 31 reads what lane 32, in the other host wave, wrote.
+const NEIGHBOUR_LDS: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0xD834_0000,
+    0x0000_0001, // ds_write_b32 v1, v0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xD8D8_0004,
+    0x0200_0001, // ds_read_b32 v2, v1 offset:4
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+/// `BAREMETAL_SHADER_OPT` bit 512 (#745, B3.3): for a wave64 group of one console wave with LDS
+/// and no atomic, the translation is lockstep's where that writes fewer group barriers, else the
+/// fast path's as before. Here lockstep's guards cost one barrier more than the fast path's
+/// exchange (2 against 1), so the fast path stays; a two-wave group, a program without LDS and
+/// one with an LDS atomic are not looked at.
+#[test]
+fn one_split_wave_with_lds_keeps_the_translation_with_fewer_barriers_with_bit_512() {
+    let emit = |words: &[u32], threads: u32, lds: bool, bits: u32| {
+        super::lower::SHADER_OPT_BITS.set(Some(bits));
+        let shader = emit_wave64_cs(words, threads, lds);
+        super::lower::SHADER_OPT_BITS.set(None);
+        shader.unwrap_or_else(|e| panic!("{threads} lanes, bits {bits}: {e}")).dxil
+    };
+    let (fast, fast_barriers) = super::counting_barriers(|| emit_cs_by(NEIGHBOUR_LDS, true, 64, true, true));
+    let (lockstep, lockstep_barriers) = super::counting_barriers(|| {
+        with_cs(NEIGHBOUR_LDS, true, 64, true, |c, native, p, _, io, res, options| {
+            super::lockstep::retry(c, native, p, io, res, options, false)
+        })
+    });
+    assert_eq!((fast_barriers, lockstep_barriers), (Some(1), Some(2)));
+    assert_ne!(fast.as_ref().unwrap().dxil, lockstep.unwrap().dxil, "the two translations differ");
+    let fast = fast.unwrap().dxil;
+    assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 0), fast, "without the bit: the fast path");
+    assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 512), fast, "with the bit: still the fast path");
+
+    // ds_add_u32 v1, v0 in place of the write: an LDS atomic is not looked at.
+    let atomic = [&NEIGHBOUR_LDS[..1], &[0xD800_0000, 0x0000_0001], &NEIGHBOUR_LDS[3..]].concat();
+    for (words, threads, lds) in [(NEIGHBOUR_LDS, 128, true), (LOCKSTEP_READLANE, 64, false), (&atomic[..], 64, true)] {
+        assert_eq!(emit(words, threads, lds, 512), emit(words, threads, lds, 0), "{threads} lanes, lds {lds}");
     }
-    super::emit_with(&c, &native, &p, &st, &io, &res, options)
+}
+
+/// Bit 512's choice: lockstep only with strictly fewer group barriers, both counted.
+#[test]
+fn lockstep_wins_only_with_fewer_barriers() {
+    assert!(super::lockstep_wins(Some(96), Some(152)));
+    assert!(!super::lockstep_wins(Some(2), Some(1)));
+    assert!(!super::lockstep_wins(Some(4), Some(4)));
+    assert!(!super::lockstep_wins(None, Some(4)));
+    assert!(!super::lockstep_wins(Some(0), None));
+}
+
+/// The predicate behind bit 512 ([`super::lower::lockstep_first`]) and the count behind its choice
+/// ([`super::counting_barriers`]): a program the rule takes, with the bit, is the program of the
+/// two with fewer barriers, whichever that is.
+#[test]
+fn bit_512_takes_the_program_with_fewer_barriers_of_the_two() {
+    let n = NEIGHBOUR_LDS.len() - 1;
+    // Four branches on lanes below 40, each storing again: lockstep tests each whole mask.
+    let branch = [
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0xBF88_0002, // s_cbranch_execz +2
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+    ];
+    let words = [&NEIGHBOUR_LDS[..n], &branch[..], &branch[..], &branch[..], &branch[..], &NEIGHBOUR_LDS[n..]].concat();
+    let (fast, f) = super::counting_barriers(|| emit_cs_by(&words, true, 64, true, true));
+    let (lock, l) = super::counting_barriers(|| {
+        with_cs(&words, true, 64, true, |c, native, p, _, io, res, options| {
+            super::lockstep::retry(c, native, p, io, res, options, false)
+        })
+    });
+    let want = if super::lockstep_wins(l, f) { lock.unwrap().dxil } else { fast.unwrap().dxil };
+    super::lower::SHADER_OPT_BITS.set(Some(512));
+    let (got, barriers) = super::counting_barriers(|| emit_wave64_cs(&words, 64, true));
+    super::lower::SHADER_OPT_BITS.set(None);
+    assert_eq!(got.unwrap().dxil, want);
+    assert_eq!(barriers, f.min(l), "the count read is the returned program's");
 }
 
 /// Lanes below 40 read lane 35 and `exec_hi` as data behind an EXEC branch (`lockstep.rs`): the
@@ -4957,11 +5172,13 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         mesh_stride: 0,
         mesh_fit: Default::default(),
         bvh_no_hit: false,
+        builder_fenced: false,
         atomic_locks: false,
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
@@ -5301,4 +5518,63 @@ fn scc_phi_resolves_lazy_mask_scc_only_at_uniform_joins() {
     let ucontainer = crate::dxbc::build(&[(FourCC::ACCC, &upart)]);
     let fast_ok = translate_with(&ucontainer, Options::default());
     assert!(fast_ok.is_ok(), "{:?}", fast_ok.err());
+}
+
+/// The title's mesh programs `2a3a85a9ac995a85` and `ba47036981c5c8eb` (#11): metadata records
+/// for three tables (user data 8 to 10), a root SRV (11 and 12) and b500 (13), nothing at 14, and
+/// a waterfall over the resource heap in user data 15 (s23) with the high dword the carry
+/// (`resource::tests::mesh_heap_waterfall`). Their root signature gives b500 two dwords and is
+/// flagged `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`, so the heap follows the parameters at 15
+/// (`native::graphics_heaps`) and the program translates. It stays "a descriptor outside the
+/// heaps" without a root signature, without the flag, and for a twin whose base is user data 14,
+/// which that root signature makes b500's second dword. With a one-dword b500 (the G-buffer
+/// programs' root signature, `6727d4b9c8c84c2f`), the heap is at 14, and that twin translates:
+/// the guesses that widen root constants (`expand_constants`, up to a heap) leave b500 one dword,
+/// clear of the placed heap.
+#[test]
+fn a_mesh_waterfall_over_the_heap_the_root_signature_places_translates() {
+    use crate::native::tests::rts0;
+    let rec = |kind: u8, root: u8, user_data: u8, slot: u8| {
+        let mut r = [0u8; 32];
+        r[0] = 0x41;
+        r[4] = kind;
+        r[5] = root;
+        r[20..23].copy_from_slice(&[4, user_data, slot]);
+        r
+    };
+    let mut meta = vec![0u8; 0x10];
+    meta[12] = 0x40;
+    for r in [rec(0, 3, 8, 0), rec(0, 3, 9, 1), rec(2, 3, 10, 2), rec(0, 1, 11, 3), rec(2, 0, 13, 4)] {
+        meta.extend(r);
+    }
+    let mut end = [0u8; 32];
+    end[0] = 0x43;
+    meta.extend(end);
+    let root = |b500: u32, flags: u32| {
+        let mut root = rts0(&[(0, 0), (0, 0), (0, 0), (3, 0), (1, b500)]);
+        root[20..24].copy_from_slice(&flags.to_le_bytes());
+        root
+    };
+    let translate = |base: u8, root: Option<&[u8]>| {
+        let code = bytes_of(&resource::tests::mesh_heap_waterfall(base));
+        let c = graphics::container_with_root(HwStage::Vs, &code, &meta, None, None, root).unwrap();
+        let options = Options { wave32_host: true, zero_copy_memory: true, ..Options::default() };
+        translate_with(&c, options).map_err(|e| e.to_string())
+    };
+    let shader = translate(23, Some(&root(2, 0x400))).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(shader.stage, HwStage::Ms);
+    assert!(shader.heap, "the lanes read the resource heap");
+    // Both heaps flagged: the resource heap is still the first after the parameters.
+    assert!(translate(23, Some(&root(2, 0xC00))).unwrap_or_else(|e| panic!("{e}")).heap);
+    for (base, root) in [
+        (23, None),
+        (23, Some(root(2, 0))),
+        (23, Some(root(2, 0x800))),
+        (22, Some(root(2, 0x400))),
+        (22, Some(root(2, 0xC00))),
+    ] {
+        let err = translate(base, root.as_deref()).err().unwrap_or_else(|| panic!("s{base} {root:?} translated"));
+        assert!(err.contains("a descriptor outside the heaps"), "s{base}: {err}");
+    }
+    assert!(translate(22, Some(&root(1, 0x400))).unwrap_or_else(|e| panic!("{e}")).heap);
 }

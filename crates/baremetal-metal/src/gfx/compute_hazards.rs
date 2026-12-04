@@ -1,0 +1,573 @@
+//! Synthetic compute boundaries from the buffer-hazard tracker (#681).
+
+use super::compute_barriers::{ComputeBarriers, DependencyMode, exact_hazard_mode};
+use crate::backend::{BarrierBefore, ComputeBackend, Dispatch};
+use crate::frame_time::{self, Metric};
+use crate::metal::Metal;
+use objc2_metal::MTLBuffer;
+use baremetal_core::fast_hash::HashMap;
+
+const RAW: u16 = 1 << 0;
+const WAW: u16 = 1 << 1;
+const WAR: u16 = 1 << 2;
+const IDENTICAL: u16 = 1 << 3;
+const PARTIAL: u16 = 1 << 4;
+const WHOLE_BUFFER: u16 = 1 << 5;
+const HEAP_UNKNOWN: u16 = 1 << 6;
+const ALL_WRITES: u16 = 1 << 7;
+const RAW_BINDLESS: u16 = 1 << 8;
+const SAME_PIPELINE: u16 = 1 << 9;
+const COVERED_SYNTHETIC: u16 = 1 << 10;
+const COVERED_TITLE: u16 = 1 << 11;
+const EXACT: u16 = 1 << 12;
+const CONSERVATIVE: u16 = 1 << 13;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Access {
+    start: u64,
+    end: u64,
+    writes: bool,
+    pool_pairs: bool,
+}
+
+impl Access {
+    fn conflicts(self, next: Self) -> bool {
+        (self.writes || next.writes) && self.start < next.end && next.start < self.end
+    }
+
+    fn classify(self, next: Self) -> u16 {
+        if !self.conflicts(next) {
+            return 0;
+        }
+        let hazard = match (self.writes, next.writes) {
+            (true, true) => WAW,
+            (true, false) => RAW,
+            _ => WAR,
+        };
+        let shape = if self.start == next.start && self.end == next.end {
+            IDENTICAL
+        } else {
+            PARTIAL
+        };
+        let broad = if self.pool_pairs || next.pool_pairs {
+            WHOLE_BUFFER | CONSERVATIVE
+        } else {
+            0
+        };
+        hazard | shape | broad
+    }
+}
+
+fn conflicts(prior: &[Access], next: &[Access]) -> bool {
+    next.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)))
+}
+
+fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
+    let Some(heap) = d.heaps.resource else { return true };
+    if heap.guest.has_active() {
+        return heap.guest.for_each_effective_range(
+            heap.buf(),
+            heap.count,
+            d.heap_access.ranges,
+            |start, end, writes, pool_pairs| {
+                out.push(Access {
+                    start,
+                    end,
+                    writes,
+                    pool_pairs,
+                });
+            },
+        );
+    }
+    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
+    for range in d.heap_access.ranges {
+        for index in range.start..range.end.min(heap.count) {
+            // SAFETY: the slot is in the live heap and the title excludes writes during submission.
+            let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
+            let size = u64::from(metadata as u32);
+            if start != 0 && size != 0 {
+                out.push(Access {
+                    start,
+                    end: start.saturating_add(size),
+                    writes: range.writes,
+                    pool_pairs: range.pool_pairs,
+                });
+            }
+        }
+    }
+    true
+}
+
+#[derive(Default)]
+struct Wave {
+    spans: Vec<Access>,
+    unknown: u16,
+}
+
+impl Wave {
+    fn add(&mut self, metal: &Metal, d: &Dispatch<'_, Metal>) {
+        let access = d.heap_access;
+        if !d.resources.is_empty() {
+            self.unknown |= WHOLE_BUFFER;
+        }
+        if access.all_writes {
+            self.unknown |= ALL_WRITES;
+        }
+        if access.all_stages != 0 {
+            self.unknown |= RAW_BINDLESS;
+        }
+        if self.add_bound_views(metal, d).is_none() {
+            self.unknown |= HEAP_UNKNOWN;
+        }
+    }
+
+    fn add_bound_views(&mut self, metal: &Metal, d: &Dispatch<'_, Metal>) -> Option<()> {
+        let access = d.heap_access;
+        if !access.ranges_complete
+            || !access.buffer_only
+            || !d.pipeline.2
+            || access.ranges.iter().any(|r| r.start > r.end)
+        {
+            return None;
+        }
+        let roots = d.root_heap_views.as_deref()?;
+        let slots = access
+            .ranges
+            .iter()
+            .filter(|r| !r.pool_pairs)
+            .flat_map(|r| (r.start..r.end).map(|index| (index, r.writes)));
+        let mut add = |gpu, len, writes| {
+            let span = metal.compute_pool_ranges.resolve(gpu, len)?;
+            self.spans.push(Access {
+                start: span.start,
+                end: span.end,
+                writes,
+                pool_pairs: false,
+            });
+            Some(())
+        };
+        for (index, writes) in slots.chain(roots.iter().copied()) {
+            let heap = d.heaps.resource.filter(|h| index < h.count)?;
+            let [gpu, texture, size] = heap.effective_argument_words(index)?;
+            if texture != 0 || size > u64::from(u32::MAX) {
+                return None;
+            }
+            if size != 0 {
+                add(gpu, size, writes)?;
+            }
+        }
+        // Joining waves can move the next wave's gate reads before earlier dispatches.
+        for (buffer, at, len) in d
+            .indirect
+            .map(|(b, at)| (b, at, 12))
+            .into_iter()
+            .chain(d.count.map(|(b, at, _)| (b, at, 4)))
+        {
+            add(metal.gpu_address(buffer, at), len, false)?;
+        }
+        Some(())
+    }
+
+    fn can_join(&self, next: &Self) -> bool {
+        self.unknown == 0 && next.unknown == 0 && !conflicts(&self.spans, &next.spans)
+    }
+}
+
+pub(super) fn plan<'d, 'r>(
+    metal: &Metal,
+    dispatches: &'d [Dispatch<'r, Metal>],
+    buffer_barriers: bool,
+    enabled: bool,
+) -> Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)> {
+    let mode = exact_hazard_mode();
+    let trace = enabled && buffer_barriers && frame_time::enabled();
+    let mut active: Vec<(&Dispatch<'_, Metal>, BarrierBefore)> =
+        Vec::with_capacity(dispatches.len());
+    let mut carry = BarrierBefore::None;
+    let mut wave = Vec::new();
+    let mut next = Vec::new();
+    let mut synthetic = Vec::new();
+    let mut previous_unknown = false;
+    for d in dispatches {
+        carry = carry.max(d.barrier_before);
+        if d.indirect.is_none() && d.groups.contains(&0) {
+            continue;
+        }
+        let recorded = std::mem::take(&mut carry);
+        let mut unknown = false;
+        let mut barrier = recorded.is_set() || previous_unknown;
+        if buffer_barriers {
+            next.clear();
+            let resolved = legacy_accesses(d, &mut next);
+            unknown = !resolved;
+            if unknown {
+                barrier = true;
+            }
+            static SAME_PIPE_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let same_pipe_free = *SAME_PIPE_FREE.get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
+            // Bisection aid for #329: skip only hazard barriers between back-to-back dispatches of one pipeline.
+            let same_pipe = same_pipe_free
+                && active.last().is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
+            if !barrier && !same_pipe && conflicts(&wave, &next) {
+                barrier = true;
+                if trace || mode != DependencyMode::Off {
+                    let mut flags = 0;
+                    if trace {
+                        for a in &wave {
+                            for b in &next {
+                                flags |= a.classify(*b);
+                            }
+                        }
+                        if active
+                            .last()
+                            .is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0))
+                        {
+                            flags |= SAME_PIPELINE;
+                        }
+                    }
+                    synthetic.push((active.len(), flags));
+                }
+            }
+            if barrier {
+                wave.clear();
+            }
+            wave.extend_from_slice(&next);
+        }
+        previous_unknown = unknown;
+        let before = ComputeBarriers::boundary(recorded, barrier && !active.is_empty(), enabled);
+        active.push((d, before));
+    }
+    let dropped = plan_waves(mode, &mut active, &synthetic, trace, |wave, d| {
+        wave.add(metal, d)
+    });
+    if dropped != 0 {
+        frame_time::count(Metric::ComputeHazardBarriersDropped, dropped);
+    }
+    active
+}
+
+#[derive(Default)]
+struct History {
+    covered: HashMap<Access, u16>,
+    cover_kinds: u16,
+    prior: Wave,
+}
+
+impl History {
+    fn classify(&self, next: &[Access], unknown: u16, legacy: u16) -> u16 {
+        let mut flags = legacy | unknown | self.prior.unknown;
+        if conflicts(&self.prior.spans, next) {
+            flags |= EXACT;
+        }
+        if flags & (EXACT | WHOLE_BUFFER | HEAP_UNKNOWN | ALL_WRITES | RAW_BINDLESS) != EXACT {
+            flags |= CONSERVATIVE;
+        }
+        for (span, cover) in &self.covered {
+            if flags & self.cover_kinds == self.cover_kinds {
+                break;
+            }
+            if flags & cover != *cover && next.iter().any(|n| span.conflicts(*n)) {
+                flags |= cover;
+            }
+        }
+        flags
+    }
+
+    fn advance(&mut self, next: &Wave, before: BarrierBefore, synthetic: bool) {
+        let cover = match before {
+            BarrierBefore::Title => COVERED_TITLE,
+            _ if synthetic => COVERED_SYNTHETIC,
+            _ => 0,
+        };
+        if cover != 0 {
+            self.cover_kinds |= cover;
+            for span in self.prior.spans.drain(..) {
+                *self.covered.entry(span).or_default() |= cover;
+            }
+        }
+        self.prior.spans.clone_from(&next.spans);
+        self.prior.unknown = next.unknown;
+    }
+}
+
+fn plan_waves<T: Copy>(
+    mode: DependencyMode,
+    active: &mut [(T, BarrierBefore)],
+    synthetic: &[(usize, u16)],
+    trace: bool,
+    mut add: impl FnMut(&mut Wave, T),
+) -> u64 {
+    if synthetic.is_empty() {
+        return 0;
+    }
+    let mut prior = Wave::default();
+    let mut next = Wave::default();
+    let mut history = History::default();
+    let mut candidates = synthetic.iter().peekable();
+    let mut start = 0;
+    let mut dropped = 0;
+    while start < active.len() {
+        let mut end = start + 1;
+        while end < active.len() && !active[end].1.is_set() {
+            end += 1;
+        }
+        let candidate = candidates.next_if(|&&(at, _)| at == start);
+        add(&mut next, active[start].0);
+        if trace && let Some(&(_, legacy)) = candidate {
+            record(history.classify(&next.spans, next.unknown, legacy));
+        }
+        for &(d, _) in &active[start + 1..end] {
+            add(&mut next, d);
+        }
+        if trace {
+            history.advance(&next, active[start].1, candidate.is_some());
+        }
+        if mode != DependencyMode::Off && candidate.is_some() && prior.can_join(&next) {
+            dropped += 1;
+            if mode == DependencyMode::Elide {
+                active[start].1 = BarrierBefore::None;
+            }
+            prior.spans.append(&mut next.spans);
+        } else {
+            std::mem::swap(&mut prior, &mut next);
+        }
+        next.spans.clear();
+        next.unknown = 0;
+        start = end;
+    }
+    dropped
+}
+
+fn record(flags: u16) {
+    for (flag, metric) in [
+        (RAW, Metric::ComputeHazardRaw),
+        (WAW, Metric::ComputeHazardWaw),
+        (WAR, Metric::ComputeHazardWar),
+        (IDENTICAL, Metric::ComputeHazardIdentical),
+        (PARTIAL, Metric::ComputeHazardPartial),
+        (WHOLE_BUFFER, Metric::ComputeHazardWholeBuffer),
+        (HEAP_UNKNOWN, Metric::ComputeHazardHeapUnknown),
+        (ALL_WRITES, Metric::ComputeHazardAllWrites),
+        (RAW_BINDLESS, Metric::ComputeHazardRawBindless),
+        (SAME_PIPELINE, Metric::ComputeHazardSamePipeline),
+        (COVERED_SYNTHETIC, Metric::ComputeHazardCoveredSynthetic),
+        (COVERED_TITLE, Metric::ComputeHazardCoveredTitle),
+        (EXACT, Metric::ComputeHazardExact),
+        (CONSERVATIVE, Metric::ComputeHazardConservative),
+    ] {
+        if flags & flag != 0 {
+            frame_time::count(metric, 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use BarrierBefore::{None, Required, Title};
+
+    fn span(start: u64, end: u64, writes: bool) -> Access {
+        Access {
+            start,
+            end,
+            writes,
+            pool_pairs: false,
+        }
+    }
+
+    fn check(
+        mode: DependencyMode,
+        boundaries: &[BarrierBefore],
+        synthetic: &[usize],
+        accesses: &[(Access, u16)],
+    ) -> (u64, Vec<BarrierBefore>) {
+        let mut active: Vec<_> = boundaries.iter().copied().enumerate().collect();
+        let synthetic: Vec<_> = synthetic.iter().map(|&index| (index, 0)).collect();
+        let dropped = plan_waves(mode, &mut active, &synthetic, false, |wave, index| {
+            let (access, unknown) = accesses[index];
+            wave.spans.push(access);
+            wave.unknown |= unknown;
+        });
+        (
+            dropped,
+            active.into_iter().map(|(_, before)| before).collect(),
+        )
+    }
+
+    #[test]
+    fn guest_heap_dispatch_without_guest_slots_joins_wave() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLDevice, MTLLibrary};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        heap.guest.pairs.set(Some((8, 16)));
+        let library = metal.dev.newLibraryWithSource_options_error(
+            &NSString::from_str("kernel void no_work() {}"), Option::None,
+        ).unwrap();
+        let function = library.newFunctionWithName(&NSString::from_str("no_work")).unwrap();
+        let pipeline = crate::metal::Pipeline(
+            metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), Option::None, true,
+        );
+        let pipeline2 = crate::metal::Pipeline(
+            metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), Option::None, true,
+        );
+        let ranges = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
+        let dispatch = || Dispatch {
+            pipeline: &pipeline,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges: &ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: true,
+            },
+            root_heap_views: Some(Vec::new()),
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+        let mut dispatches = [dispatch(), dispatch()];
+        dispatches[1].pipeline = &pipeline2;
+        let mut wave = Wave::default();
+        wave.add(&metal, &dispatches[0]);
+        assert!(wave.can_join(&wave));
+        assert_eq!(plan(&metal, &dispatches, true, true)[1].1, None);
+        // A resolved guest slot with disjoint ranges still joins without a barrier.
+        let pool_a = metal.host_buffer(65536).unwrap();
+        let pool_b = metal.host_buffer(65536).unwrap();
+        let ranges_0 = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let ranges_1 = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
+        heap.guest.set_resolved(0, metal.gpu_address(&pool_a.0, pool_a.1), 64);
+        heap.guest.set_resolved(1, metal.gpu_address(&pool_b.0, pool_b.1), 64);
+        dispatches[0].heap_access.ranges = &ranges_0;
+        dispatches[1].heap_access.ranges = &ranges_1;
+        dispatches[1].heap_access.guest_descriptors = true;
+        assert_eq!(plan(&metal, &dispatches, true, true)[1].1, None);
+
+        // An overlapping resolved guest slot triggers an exact hazard barrier.
+        heap.guest.set_resolved(1, metal.gpu_address(&pool_a.0, pool_a.1) + 32, 64);
+        assert_eq!(plan(&metal, &dispatches, true, true)[1].1, Required);
+
+        // An unresolved guest slot falls back to a conservative barrier, and CPU write clears it.
+        heap.guest.set_resolved(1, metal.gpu_address(&pool_b.0, pool_b.1), 64);
+        heap.guest.set_resolved(0, crate::gfx::guest::UNKNOWN_SLOT.0, crate::gfx::guest::UNKNOWN_SLOT.1);
+        assert_eq!(plan(&metal, &dispatches, true, true)[1].1, Required);
+        metal.write_buffer(&heap, 0, &pool_a.0, pool_a.1, 64);
+        assert_eq!(plan(&metal, &dispatches, true, true)[1].1, None);
+    }
+
+    #[test]
+    fn compute_hazards_keep_329_style_raw_overlap_and_other_write_conflicts() {
+        let write = span(100, 160, true);
+        let read = span(120, 160, false);
+        let baseline = [None, Required];
+        for pair in [[write, read], [read, write], [write, write]] {
+            assert_eq!(
+                check(
+                    DependencyMode::Elide,
+                    &baseline,
+                    &[1],
+                    &pair.map(|a| (a, 0))
+                ),
+                (0, baseline.to_vec())
+            );
+        }
+        assert_eq!(write.classify(read), RAW | PARTIAL);
+        assert_eq!(read.classify(write), WAR | PARTIAL);
+        assert_eq!(write.classify(write), WAW | IDENTICAL);
+        assert_eq!(read.classify(read), 0);
+    }
+
+    #[test]
+    fn compute_hazards_off_verify_and_elide_use_the_same_baseline() {
+        let baseline = [None, Required, Required, Title, Required];
+        let ranges = [
+            (span(100, 120, true), 0),
+            (span(120, 140, true), 0),
+            (span(132, 136, false), 0),
+            (span(110, 114, false), 0),
+            (span(110, 114, false), 0),
+        ];
+        assert_eq!(
+            check(DependencyMode::Off, &baseline, &[1, 2, 4], &ranges),
+            (0, baseline.to_vec())
+        );
+        assert_eq!(
+            check(DependencyMode::Verify, &baseline, &[1, 2, 4], &ranges),
+            (2, baseline.to_vec())
+        );
+        assert_eq!(
+            check(DependencyMode::Elide, &baseline, &[1, 2, 4], &ranges),
+            (2, vec![None, None, Required, Title, None])
+        );
+    }
+
+    #[test]
+    fn compute_hazards_check_later_dispatches_and_previously_joined_waves() {
+        let ranges = [
+            (span(100, 120, true), 0),
+            (span(120, 140, true), 0),
+            (span(140, 160, true), 0),
+            // An indirect record read by the next wave's batched gate.
+            (span(100, 112, false), 0),
+        ];
+        assert_eq!(
+            check(
+                DependencyMode::Elide,
+                &[None, Required, Required, None],
+                &[1, 2],
+                &ranges
+            ),
+            (1, vec![None, None, Required, None])
+        );
+    }
+
+    #[test]
+    fn compute_hazards_keep_unknown_and_required_boundaries() {
+        let baseline = [None, Required, Required, Required];
+        let ranges = [
+            (span(100, 120, true), 0),
+            (span(120, 140, true), RAW_BINDLESS),
+            (span(140, 160, true), 0),
+            (span(160, 180, true), 0),
+        ];
+        assert_eq!(
+            check(DependencyMode::Elide, &baseline, &[1, 2], &ranges),
+            (0, baseline.to_vec())
+        );
+    }
+
+    #[test]
+    fn compute_hazards_distinguish_pending_and_covered_accesses() {
+        let wave = |a| Wave {
+            spans: vec![a],
+            unknown: 0,
+        };
+        let mut history = History::default();
+        let write = span(100, 120, true);
+        let read = span(110, 120, false);
+        history.advance(&wave(write), None, false);
+        assert_eq!(history.classify(&[read], 0, RAW), RAW | EXACT);
+        history.advance(&wave(span(120, 140, true)), Title, false);
+        assert_eq!(
+            history.classify(&[read], 0, RAW),
+            RAW | COVERED_TITLE | CONSERVATIVE
+        );
+        history.advance(&wave(write), Required, true);
+        assert_eq!(
+            history.classify(&[span(120, 140, false)], 0, RAW),
+            RAW | COVERED_SYNTHETIC | CONSERVATIVE
+        );
+    }
+}

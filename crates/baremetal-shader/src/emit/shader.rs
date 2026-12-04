@@ -70,7 +70,10 @@ pub const VIEW_WRITES_BYTES: u32 = ATOMIC_LOCKS_AT + 4 * ATOMIC_LOCKS;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    pub const FORCE_EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// 16-bit types present; with [`NATIVE_LOW_PRECISION`], native ones.
+    pub const LOW_PRECISION: u64 = 1 << 5;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// UAVs in a vertex, geometry or mesh program.
@@ -80,6 +83,8 @@ pub(crate) mod flags {
     pub const INT64: u64 = 1 << 20;
     /// `SV_Barycentrics` read in a pixel shader.
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// The 16-bit types are native (`half`, `i16`), not minimum precision.
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const ATOMIC64_TYPED: u64 = 1 << 27;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
@@ -609,9 +614,9 @@ impl Shader {
         );
         let h = self.annotate(block, h, props.0, props.1);
         // Unordered typed, raw and structured buffers (kinds 10-12), and
-        // typed buffers read (their format kind, `Lower::view_word`).
+        // typed buffers read (their format kind), and 3D UAVs (their W range).
         let kind = props.0 & 0xFF;
-        if !sampler && (kind == 10 || props.0 & 0x1000 != 0 && (11..=12).contains(&kind)) {
+        if !sampler && (kind == 10 || props.0 & 0x1000 != 0 && matches!(kind, 4 | 11 | 12)) {
             self.view_index.insert(h, index);
         }
         // Texture shader views (kinds 1-9).
@@ -644,6 +649,8 @@ impl Shader {
             (flags::SAMPLER_HEAP, uses.sampler_heap),
             (flags::WAVE_OPS, uses.wave),
             (flags::INT64, uses.int64),
+            (flags::LOW_PRECISION, uses.native16),
+            (flags::NATIVE_LOW_PRECISION, uses.native16),
         ] {
             self.flags = if used { self.flags | flag } else { self.flags & !flag };
         }
@@ -1011,6 +1018,10 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            // D3D_SHADER_FEATURE_NATIVE_16BIT_SHADER_OPS (minimum precision would be 0x10).
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

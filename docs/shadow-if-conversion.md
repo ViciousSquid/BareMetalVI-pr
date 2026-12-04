@@ -159,7 +159,7 @@ The four GPU value tests are in
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/predicated_gpu.rs"));
 ```
 
-Then run on the native arm64 host (not under Rosetta):
+Then run on the native arm64 host:
 
 ```bash
 CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p baremetal-gpu predicated_multi_wave -- --nocapture
@@ -186,8 +186,8 @@ Use Rust 1.98.1, offline dependencies, `CARGO_TARGET_DIR=target`, and four build
 and test commands used here:
 
 ```bash
-cargo build -j4 --offline --release --target x86_64-apple-darwin -p baremetal
-cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-shader
+cargo build -j4 --offline --release -p baremetal
+cargo test -j4 --offline --release -p baremetal-shader
 git diff --check
 ```
 
@@ -195,7 +195,7 @@ The native command is:
 
 ```bash
 BAREMETAL_CACHE_DIR="$PWD/target/shadow-cache" \
-  target/x86_64-apple-darwin/release/baremetal translate --list --jobs 4 \
+  target/release/baremetal translate --list --jobs 4 \
   "$HOME/.cache/baremetal/cache/native-shaders/containers"
 ```
 
@@ -210,7 +210,7 @@ The faster `baremetal-shader` sweep was run before and after, four workers, with
 `--list` of all filenames because these cache files have no `.bin` suffix:
 
 ```bash
-cargo run -j4 --offline --release --target x86_64-apple-darwin \
+cargo run -j4 --offline --release \
   -p baremetal-shader --example sweep -- \
   "$HOME/.cache/baremetal/cache/native-shaders/containers" -j 4 \
   --list /tmp/native-shader-all-files.txt > /tmp/shadow-sweep.tsv

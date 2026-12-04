@@ -8,18 +8,14 @@
 #[path = "../build_git.rs"]
 mod build_git;
 mod census;
+mod console;
 mod inspect;
 #[cfg(target_os = "macos")]
 mod native_arch;
 #[cfg(target_os = "macos")]
 mod native_run;
-#[cfg(windows)]
-mod prebuild;
 mod run;
 mod shader;
-#[cfg(windows)]
-mod translate;
-#[cfg(not(windows))]
 mod translate_native;
 #[cfg(target_os = "macos")]
 mod warm;
@@ -30,12 +26,13 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use console::{Console, ConsoleRequest};
 
 #[derive(Parser)]
 #[command(
     name = "baremetal",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "Run an Xbox Series title natively on macOS"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -145,9 +142,10 @@ enum Command {
         /// or stubbed, and exit without running the entry point.
         #[arg(long, conflicts_with = "execute")]
         list_imports: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees.
+        /// On a Mac, Automatic selects Series X with at least 32 GB of memory and 14 Apple GPU cores.
+        #[arg(long, value_enum, default_value_t = ConsoleRequest::Automatic)]
+        console: ConsoleRequest,
         /// macOS native host: no window; frames are presented to an offscreen layer.
         #[arg(long)]
         headless: bool,
@@ -164,12 +162,6 @@ enum Command {
 enum Unimplemented {
     Trap,
     Zero,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Console {
-    SeriesX,
-    SeriesS,
 }
 
 /// Registers [`save_pipelines_before_exit`] with libc's `atexit`, for the ways this process ends
@@ -192,11 +184,28 @@ fn save_pipelines_at_exit() {
 /// Adds and writes what the pipeline archives still have queued, waiting at most 8 s (5 s of adds,
 /// then the write) on a thread of its own, so an exit cannot hang on it (#217). Pipelines still
 /// queued after that are lost and compiled again next run. Once per process, whichever exit path
-/// gets there first.
+/// gets there first. The run's totals are logged first ([`log_run_totals`]).
 #[cfg(target_os = "macos")]
 fn save_pipelines_before_exit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(save_pipelines_now);
+    ONCE.call_once(|| {
+        log_run_totals();
+        save_pipelines_now();
+    });
+}
+
+/// `BAREMETAL_TRACE_FRAME_TIME`: what the whole run did, once at exit (#2): DirectStorage's
+/// totals and the largest footprint the process had (the kernel's maximum, not a sample).
+#[cfg(target_os = "macos")]
+fn log_run_totals() {
+    if !baremetal_core::trace_counters::totals_on() {
+        return;
+    }
+    if let Some(line) = baremetal_hle::modules::dstorage::TOTALS.line() {
+        tracing::warn!("{line}");
+    }
+    let peak_mb = baremetal_platform::mem::footprint_peak() >> 20;
+    tracing::warn!("run totals: peak_footprint_mb={peak_mb}");
 }
 
 #[cfg(target_os = "macos")]
@@ -210,6 +219,51 @@ fn save_pipelines_now() {
         Some(Ok(left)) => tracing::warn!(left, "pipelines still queued for the archive at exit"),
         _ => tracing::warn!("the pipeline archive was not written within 8 s; exiting without it"),
     }
+}
+
+/// Drain once even if a window quit races a signal or the title returning.
+#[cfg(target_os = "macos")]
+fn shutdown_gpu() {
+    static SHUTDOWN: std::sync::Once = std::sync::Once::new();
+    finish_shutdown(
+        &SHUTDOWN,
+        || {
+            let (in_flight, left) =
+                baremetal_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
+            tracing::warn!(in_flight, left, "stopped the GPU's work; exiting");
+        },
+        save_pipelines_before_exit,
+        baremetal_gpu::native::silent::flush,
+    );
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn finish_shutdown(
+    once: &std::sync::Once,
+    drain: impl FnOnce(),
+    save: impl FnOnce(),
+    flush: impl FnOnce(),
+) {
+    once.call_once(|| {
+        drain();
+        save();
+        flush();
+    });
+}
+
+#[test]
+fn shutdown_drains_before_saving_and_only_once() {
+    let once = std::sync::Once::new();
+    let steps = std::cell::RefCell::new(Vec::new());
+    for _ in 0..2 {
+        finish_shutdown(
+            &once,
+            || steps.borrow_mut().push("drain"),
+            || steps.borrow_mut().push("save"),
+            || steps.borrow_mut().push("flush"),
+        );
+    }
+    assert_eq!(*steps.borrow(), ["drain", "save", "flush"]);
 }
 
 /// SIGTERM, SIGINT and SIGHUP (and a fatal fault of the title) stop the process after its GPU work is woken and drained
@@ -261,12 +315,7 @@ fn stop_gpu_on_signals() {
         tracing::warn!(signal = sig, "stopping: waking and draining the GPU's queued work first");
         // A command buffer still running on the GPU gets up to 20 s in all: run-native.sh's
         // `timeout` gives a run 30 s past its --seconds stop.
-        let (in_flight, left) =
-            baremetal_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
-        tracing::warn!(in_flight, left, "stopped the GPU's work; exiting");
-        // Before `exit`, so before C++ statics are torn down; the `atexit` call then does nothing.
-        save_pipelines_before_exit();
-        baremetal_gpu::native::silent::flush();
+        shutdown_gpu();
         std::process::exit(128 + sig);
     });
     if spawned.is_err() {
@@ -275,11 +324,6 @@ fn stop_gpu_on_signals() {
         unsafe { pthread_sigmask(SIG_UNBLOCK, &set, std::ptr::null_mut()) };
     }
 }
-
-/// Diagnostics: the heap bytes Rust code holds, for the statistics.
-#[cfg(all(windows, feature = "diagnostics"))]
-#[global_allocator]
-static ALLOC: baremetal_gpu::CountingAlloc = baremetal_gpu::CountingAlloc;
 
 /// The project was called victory: a `VICTORY_X` switch still sets `BAREMETAL_X` unless that
 /// is set, so older scripts and notes keep working.
@@ -301,11 +345,6 @@ fn main() -> Result<()> {
     stop_gpu_on_signals();
     #[cfg(target_os = "macos")]
     save_pipelines_at_exit();
-    // The audio recorder `run` starts for `BAREMETAL_AUDIO_CAPTURE`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if baremetal_hle::modules::audio::capture::child() {
-        return Ok(());
-    }
     let cli = Cli::parse();
     match cli.command {
         Command::Inspect {
@@ -332,10 +371,6 @@ fn main() -> Result<()> {
             cache: true,
             ..
         } => {
-            #[cfg(windows)]
-            {
-                translate::warm(paths, jobs, pipelines)
-            }
             // The native host's warm-up goes from the containers earlier runs
             // kept, and its Metal libraries and pipelines are made in the run.
             #[cfg(target_os = "macos")]
@@ -347,7 +382,7 @@ fn main() -> Result<()> {
                 );
                 warm::native(jobs)
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(not(target_os = "macos"))]
             {
                 anyhow::ensure!(!pipelines, "pipeline warm-up needs a Windows host");
                 translate_native::run(paths, false, jobs, true)
@@ -363,12 +398,6 @@ fn main() -> Result<()> {
             mesh_pairs,
             sets,
         } => {
-            #[cfg(windows)]
-            {
-                anyhow::ensure!(mesh_pairs.is_none() && sets.is_none(), "--mesh-pairs and --sets are for the native host");
-                translate::run(paths, validate, pipelines, list, jobs)
-            }
-            #[cfg(not(windows))]
             {
                 if let Some(pairs) = mesh_pairs {
                     return translate_native::mesh_pairs(&pairs, paths);
@@ -399,10 +428,14 @@ fn main() -> Result<()> {
                 strict,
                 execute,
                 list_imports,
-                console,
+                console.resolve(),
                 &title_args,
                 headless,
             )?;
+            #[cfg(target_os = "macos")]
+            if execute {
+                shutdown_gpu();
+            }
             if code != 0 {
                 // Preserve all 32 bits of the Windows process status.
                 std::process::exit(code as i32);
@@ -514,6 +547,7 @@ mod build_git_tests {
         assert!(watched.iter().any(|p| p.ends_with("logs/HEAD")));
         assert!(watched.iter().any(|p| p.ends_with("refs/heads/feat/hud")));
         assert!(watched.iter().any(|p| p.ends_with("packed-refs")));
+        assert_eq!(build_git::branch(&worktree_checkout), "feat/hud");
         assert_eq!(
             build_git::commit_from_files(&worktree_checkout).as_deref(),
             Some("e20c939")
@@ -530,6 +564,9 @@ mod build_git_tests {
             build_git::commit_from_files(&worktree_checkout).as_deref(),
             Some("41d6563")
         );
+
+        fs::write(worktree_git.join("HEAD"), "41d6563000000000000000000000000000000000\n").unwrap();
+        assert_eq!(build_git::branch(&worktree_checkout), "detached");
 
         let _ = fs::remove_dir_all(&root);
     }

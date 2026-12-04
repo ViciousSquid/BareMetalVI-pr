@@ -1,4 +1,4 @@
-//! End to end on an arm64 host with no Rosetta: build `hostprobe.c` into a Windows DLL (with a real import
+//! End to end on the arm64 host: build `hostprobe.c` into a Windows DLL (with a real import
 //! table for `host.dll`), lift it, build the lifted code and the runtime into a dylib, load it into this very
 //! (arm64) test process, bind the imports to Rust functions and run exports.
 //!

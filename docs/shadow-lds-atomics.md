@@ -223,7 +223,7 @@ Append this test-only include to
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/communicating_gpu.rs"));
 ```
 
-Run on the native arm64 host, not under Rosetta:
+Run on the native arm64 host:
 
 ```bash
 CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p baremetal-gpu communicating_multi_wave -- --nocapture
@@ -256,17 +256,17 @@ this clone are at `CARGO_HOME="$PWD/../xcl-tools/cargo"`; set
 `setpriority: Operation not permitted` but executes the command).
 
 ```bash
-cargo build -j4 --offline --release --target x86_64-apple-darwin -p baremetal
-cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-shader
-cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-shader -- \
+cargo build -j4 --offline --release -p baremetal
+cargo test -j4 --offline --release -p baremetal-shader
+cargo test -j4 --offline --release -p baremetal-shader -- \
   --skip emit::wave32_tests::a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves
 git diff --check
 
 BAREMETAL_CACHE_DIR=/tmp/native-shader-r3-native-cache \
-  target/x86_64-apple-darwin/release/baremetal translate --list --jobs 4 \
+  target/release/baremetal translate --list --jobs 4 \
   ../baremetal-test/crosslane-containers
 
-cargo run -j4 --offline --release --target x86_64-apple-darwin \
+cargo run -j4 --offline --release \
   -p baremetal-shader --example sweep -- \
   "$HOME/.cache/baremetal/cache/native-shaders/containers" -j 4 \
   --list /tmp/native-shader-loop-files.txt > /tmp/native-shader-r3-final.tsv

@@ -1,7 +1,7 @@
 //! Structured exception handling over lifted frames on arm64: a C fixture with `__try`/`__except`/`__finally`
 //! (built with `-fms-extensions` for the MinGW target, so its `.pdata`/`.xdata` carry C scope tables and the
 //! personality is the imported `__C_specific_handler`). Faults in lifted code arrive as signals, become
-//! `EXCEPTION_RECORD`s, and are dispatched as on the Rosetta host: vectored handlers, then the frames'
+//! `EXCEPTION_RECORD`s, and are dispatched as on Windows: vectored handlers, then the frames'
 //! language handlers over the image's unwind data (`RtlVirtualUnwind`), the filters run as guest code, and
 //! the unwinder resumes at the `__except` block of the frame that took it, dropping the host frames below.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]

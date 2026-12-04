@@ -1,54 +1,12 @@
-//! What differs between the two macOS hosts of `baremetal run`: under Rosetta (x86-64) the title's own
-//! code runs as it is behind a GS-swapping bridge; in an arm64 process it runs recompiled
-//! (`baremetal-recomp`, built outside the repo) behind `baremetal-rt`. Everything else in `native_run` is shared.
+//! How `baremetal run` reaches the title's code: it runs recompiled (`baremetal-recomp`, lifted outside the
+//! repo with `tools/macos/lift-all.sh`) behind `baremetal-rt`, in the arm64 process.
 
 use anyhow::Result;
 use baremetal_loader::native::NativeImage;
 use baremetal_loader::{BindReport, ImportResolver, UnimplementedPolicy};
 
-#[cfg(target_arch = "x86_64")]
-mod imp {
-    use super::*;
-
-    pub fn has_unit(_dll: &str) -> bool {
-        true
-    }
-
-    pub fn start() -> Result<()> {
-        Ok(())
-    }
-
-    pub fn attach(_name: &str, _image: &NativeImage) -> Result<()> {
-        Ok(())
-    }
-
-    pub fn bind(
-        image: &NativeImage,
-        resolver: &dyn ImportResolver,
-        policy: UnimplementedPolicy,
-    ) -> Result<BindReport> {
-        let report = baremetal_loader::native::bind_imports(image, resolver, policy)?;
-        image.finalize()?;
-        Ok(report)
-    }
-
-    pub fn gpu_bridge() -> baremetal_gpu::object::Bridge {
-        use baremetal_loader::native as n;
-        baremetal_gpu::object::Bridge {
-            is_bridged: n::is_bridged,
-            copy_of: n::bridged_copy_of,
-            expose: |this, len, area| {
-                // SAFETY: forwarded: a live object of ours whose first word is such a table.
-                unsafe { n::expose_object(this, len, area) }
-            },
-            declare_win64: n::declare_win64,
-        }
-    }
-}
-
 /// The recompiled title lives in `$BAREMETAL_LIFT_DIR`: `rt/librt.dylib` (the runtime, built `-DRT_MULTI`) and, per image,
 /// `<name>/lib<name>.dylib` where `<name>` is the file name in lower case without `.exe` or `.dll`.
-#[cfg(target_arch = "aarch64")]
 mod imp {
     use std::path::PathBuf;
 

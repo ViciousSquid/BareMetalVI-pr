@@ -1,10 +1,10 @@
 //! A fast content hash for telling whether texture memory changed (not cryptographic).
 //!
-//! Texture sync hashes hundreds of MiB of title memory a second. The process runs under Rosetta,
-//! where BLAKE3's x86 SIMD paths are translated and slow (about 1.5 GB/s measured in a world run);
-//! change detection needs no collision resistance against an adversary, only a negligible chance
-//! of two different contents hashing alike. Four 64-bit multiply-rotate lanes over 32-byte blocks
-//! (scalar integer work, which Rosetta translates one to one), folded into 128 bits.
+//! Texture sync hashes hundreds of MiB of title memory a second. Change detection needs no
+//! collision resistance against an adversary, only a negligible chance of two different contents
+//! hashing alike. Four 64-bit multiply-rotate lanes over 32-byte blocks (plain scalar integer
+//! work), folded into 128 bits. It was written when the host ran under Rosetta, where BLAKE3's x86
+//! SIMD paths were translated and slow (#305).
 //!
 //! The result does not depend on how the input is split across `update` calls.
 
@@ -145,10 +145,10 @@ mod tests {
         assert_ne!(hash(&[]), hash(&[0]));
     }
 
-    /// `cargo test --release --target x86_64-apple-darwin -p baremetal-gpu content_hash -- --ignored
-    /// --nocapture`: throughput against BLAKE3 in the process's own (translated) architecture.
+    /// `cargo test --release -p baremetal-gpu content_hash -- --ignored --nocapture`: throughput
+    /// against BLAKE3.
     #[test]
-    #[ignore]
+    #[ignore = "manual throughput benchmark for texture change detection (#305)"]
     fn throughput_against_blake3() {
         let bytes = vec![0x5Au8; 64 << 20];
         let t = std::time::Instant::now();

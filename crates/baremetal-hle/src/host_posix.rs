@@ -26,11 +26,11 @@ use baremetal_platform::sync::{Event, Semaphore};
 use baremetal_platform::thread;
 
 mod coreaudio;
+pub use coreaudio::set_windowed_mute;
 pub(crate) mod fake_dll;
 pub(crate) mod files;
 mod mf;
 mod mixer;
-#[cfg(target_arch = "aarch64")]
 mod unwinding;
 mod sync;
 mod system;
@@ -116,7 +116,27 @@ pub extern "system" fn GetTickCount() -> u32 {
 }
 
 pub extern "system" fn Sleep(ms: u32) {
-    thread::sleep(Duration::from_millis(u64::from(ms)));
+    sleep_with(ms, std::thread::yield_now, thread::sleep);
+}
+
+fn sleep_with(ms: u32, yield_now: impl FnOnce(), sleep: impl FnOnce(Duration)) {
+    if ms == 0 {
+        yield_now();
+    } else {
+        sleep(Duration::from_millis(u64::from(ms)));
+    }
+}
+
+#[test]
+fn zero_sleep_yields_and_positive_sleep_waits() {
+    let yielded = std::cell::Cell::new(false);
+    sleep_with(0, || yielded.set(true), |_| panic!("zero sleep waited"));
+    assert!(yielded.get());
+    let slept = std::cell::Cell::new(None);
+    sleep_with(17, || panic!("positive sleep yielded"), |duration| {
+        slept.set(Some(duration));
+    });
+    assert_eq!(slept.get(), Some(Duration::from_millis(17)));
 }
 
 // Memory.
@@ -229,8 +249,7 @@ fn page_flags(p: Protect) -> u32 {
 
 /// Reserves `len` bytes (a multiple of [`GRANULARITY`]) at `at`, or at an
 /// address that is a multiple of it: more than that is reserved and the ends
-/// given back, since macOS reserves on its page size (16 KiB; 4 KiB under
-/// Rosetta).
+/// given back, since macOS reserves on its page size (16 KiB on arm64).
 fn reserve_granular(at: Option<usize>, len: usize) -> std::io::Result<*mut u8> {
     if at.is_some() {
         // SAFETY: fresh address space; a fixed address fails if taken.
@@ -553,12 +572,28 @@ struct ThreadState {
     exit_code: u32,
 }
 
-static HANDLES: LazyLock<Mutex<HashMap<usize, Object>>> = LazyLock::new(Default::default);
+static HANDLES: LazyLock<std::sync::RwLock<HashMap<usize, Object>>> = LazyLock::new(Default::default);
+
+/// The table under the exclusive lock, for the rarer users outside this file.
+fn handles_exclusive() -> std::sync::RwLockWriteGuard<'static, HashMap<usize, Object>> {
+    HANDLES.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Handle lookups under a shared lock (`BAREMETAL_HANDLES_RWLOCK`, on by default), so the title's many
+/// threads signalling and waiting do not queue on the table; `=0`: readers take the exclusive lock as before.
+fn handle_get<R>(handle: *mut c_void, f: impl FnOnce(Option<&Object>) -> R) -> R {
+    static SHARED: LazyLock<bool> = LazyLock::new(|| baremetal_core::switches::HANDLES_RWLOCK.on());
+    if *SHARED {
+        f(HANDLES.read().unwrap_or_else(|e| e.into_inner()).get(&(handle as usize)))
+    } else {
+        f(HANDLES.write().unwrap_or_else(|e| e.into_inner()).get(&(handle as usize)))
+    }
+}
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 fn new_handle(object: Object) -> *mut c_void {
     let handle = (NEXT_HANDLE.fetch_add(1, Ordering::Relaxed) as usize) << 2;
-    if baremetal_core::switches::TRACE_HANDLES.on() {
+    if baremetal_core::switch_on!(baremetal_core::switches::TRACE_HANDLES) {
         let kind = match &object {
             Object::Event(_) => "event",
             Object::Semaphore(_) => "semaphore",
@@ -582,7 +617,7 @@ fn new_handle(object: Object) -> *mut c_void {
         }
         tracing::warn!("handle {handle:#x} ({kind}) made at image+ {chain:x?}");
     }
-    lock(&HANDLES).insert(handle, object);
+    HANDLES.write().unwrap_or_else(|e| e.into_inner()).insert(handle, object);
     handle as *mut c_void
 }
 
@@ -602,10 +637,10 @@ pub extern "system" fn CreateEventW(
 }
 
 fn event_of(handle: *mut c_void) -> Option<Arc<Event>> {
-    match lock(&HANDLES).get(&(handle as usize)) {
+    handle_get(handle, |o| match o {
         Some(Object::Event(e)) => Some(e.clone()),
         _ => None,
-    }
+    })
 }
 
 pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
@@ -640,7 +675,7 @@ pub extern "system" fn CreateSemaphoreW(
     match Semaphore::new(initial as u32, max as u32) {
         Ok(s) => {
             let h = new_handle(Object::Semaphore(Arc::new(s)));
-            if baremetal_core::switches::TRACE_HANDLES.on() {
+            if baremetal_core::switch_on!(baremetal_core::switches::TRACE_HANDLES) {
                 tracing::warn!("semaphore {h:?} initial {initial} max {max}");
             }
             h
@@ -658,10 +693,10 @@ pub extern "system" fn ReleaseSemaphore(
     previous: *mut i32,
 ) -> i32 {
     watched(handle as usize, "release", count as u32);
-    let semaphore = match lock(&HANDLES).get(&(handle as usize)) {
+    let semaphore = handle_get(handle, |o| match o {
         Some(Object::Semaphore(s)) => Some(s.clone()),
         _ => None,
-    };
+    });
     let Some(s) = semaphore else {
         tracing::warn!("ReleaseSemaphore on {handle:p}: not a semaphore");
         set_error(ERROR_INVALID_HANDLE);
@@ -699,14 +734,14 @@ pub(crate) enum Waitable {
 
 impl Waitable {
     fn of(handle: *mut c_void) -> Option<Waitable> {
-        match lock(&HANDLES).get(&(handle as usize)) {
+        handle_get(handle, |o| match o {
             Some(Object::Event(e)) => Some(Waitable::Event(e.clone())),
             Some(Object::Thread(t)) => Some(Waitable::Event(t.done.clone())),
             Some(Object::Semaphore(s)) => Some(Waitable::Semaphore(s.clone())),
             Some(Object::Mutex(m)) => Some(Waitable::Mutex(m.clone())),
             Some(Object::Timer(t)) => Some(Waitable::Event(t.event.clone())),
             _ => None,
-        }
+        })
     }
 
     fn wait(&self, timeout: Option<Duration>) -> bool {
@@ -834,7 +869,7 @@ pub extern "system" fn WaitForMultipleObjectsEx(
 }
 
 pub extern "system" fn CloseHandle(handle: *mut c_void) -> i32 {
-    if lock(&HANDLES).remove(&(handle as usize)).is_none() {
+    if HANDLES.write().unwrap_or_else(|e| e.into_inner()).remove(&(handle as usize)).is_none() {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     }
@@ -843,10 +878,7 @@ pub extern "system" fn CloseHandle(handle: *mut c_void) -> i32 {
 
 fn is_current_process(handle: *mut c_void) -> bool {
     handle as isize == -1
-        || matches!(
-            lock(&HANDLES).get(&(handle as usize)),
-            Some(Object::Process)
-        )
+        || handle_get(handle, |o| matches!(o, Some(Object::Process)))
 }
 
 pub extern "system" fn DuplicateHandle(
@@ -877,7 +909,7 @@ pub extern "system" fn DuplicateHandle(
         -1 => Object::Process,
         -2 => Object::Thread(current_thread_object()),
         _ => {
-            let mut handles = lock(&HANDLES);
+            let mut handles = HANDLES.write().unwrap_or_else(|e| e.into_inner());
             let found = if options & DUPLICATE_CLOSE_SOURCE != 0 {
                 handles.remove(&(source_handle as usize))
             } else {
@@ -952,7 +984,7 @@ pub extern "system" fn CreateThread(
             },
             move |code| {
                 system::fls_thread_exit();
-                if baremetal_core::switches::TRACE_HANDLES.on() {
+                if baremetal_core::switch_on!(baremetal_core::switches::TRACE_HANDLES) {
                     tracing::warn!("title thread ends, code {code:#x}");
                 }
                 lock(&finished.state).exit_code = code;
@@ -995,10 +1027,10 @@ pub extern "system" fn ExitThread(code: u32) -> ! {
 }
 
 fn thread_of(handle: *mut c_void) -> Option<Arc<ThreadObject>> {
-    match lock(&HANDLES).get(&(handle as usize)) {
+    handle_get(handle, |o| match o {
         Some(Object::Thread(t)) => Some(t.clone()),
         _ => None,
-    }
+    })
 }
 
 /// Where a thread is when Mach stops it should be title code, or it could
@@ -1181,7 +1213,6 @@ pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
 
 /// Exceptions on the arm64 host: the loader's dispatcher and unwinder over lifted frames (`seh`), and the
 /// two functions that read the caller's registers as `Raw` thunks over the `Cpu` (`title::arm64`).
-#[cfg(target_arch = "aarch64")]
 fn exceptions(name: &str) -> Option<usize> {
     use crate::title::arm64::raw_export;
     Some(match name {
@@ -1201,32 +1232,6 @@ fn exceptions(name: &str) -> Option<usize> {
         "SetUnhandledExceptionFilter" => crate::fn_addr!(unwinding::set_unhandled_exception_filter),
         _ => return None,
     })
-}
-
-#[cfg(target_arch = "x86_64")]
-fn exceptions(name: &str) -> Option<usize> {
-    use native::seh::api;
-    let direct = |address: usize| {
-        crate::title::declare_direct(address);
-        Some(address)
-    };
-    match name {
-        "RtlCaptureContext" => direct(api::capture_context_address()),
-        "RaiseException" => direct(api::raise_exception_address()),
-        "DebugBreak" => direct(api::debug_break_address()),
-        "RtlLookupFunctionEntry" => Some(crate::fn_addr!(api::lookup_function_entry)),
-        "RtlVirtualUnwind" => Some(crate::fn_addr!(api::virtual_unwind)),
-        "RtlAddFunctionTable" => Some(crate::fn_addr!(api::add_function_table)),
-        "RtlDeleteFunctionTable" => Some(crate::fn_addr!(api::delete_function_table)),
-        "RtlPcToFileHeader" => Some(crate::fn_addr!(api::pc_to_file_header)),
-        "RtlRestoreContext" => Some(crate::fn_addr!(api::restore_context)),
-        "RtlUnwindEx" => Some(crate::fn_addr!(api::unwind_ex)),
-        "__C_specific_handler" => Some(crate::fn_addr!(api::c_specific_handler)),
-        "AddVectoredExceptionHandler" => Some(crate::fn_addr!(api::add_vectored)),
-        "RemoveVectoredExceptionHandler" => Some(crate::fn_addr!(api::remove_vectored)),
-        "SetUnhandledExceptionFilter" => Some(crate::fn_addr!(api::set_unhandled)),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

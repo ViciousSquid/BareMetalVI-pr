@@ -30,7 +30,7 @@ run() { # run <fake-os> <dylib-var-or-empty> -> verify.sh's output and status
 # A Mac without the dylib: fails before any gate, naming the converter.
 out=$(run Darwin "$root/missing.dylib") && { echo "FAIL: missing dylib did not fail" >&2; exit 1; }
 case "$out" in
-  *"no Metal Shader Converter"*"install Apple's Metal Shader Converter"*) ;;
+  *"Metal Shader Converter not found"*"Download"*) ;;
   *) echo "FAIL: Darwin without the dylib: $out" >&2; exit 1 ;;
 esac
 case "$out" in
@@ -44,7 +44,7 @@ case "$out" in
   *) echo "FAIL: Linux skipped the gates: $out" >&2; exit 1 ;;
 esac
 case "$out" in
-  *"no Metal Shader Converter"*) echo "FAIL: Linux checked the dylib: $out" >&2; exit 1 ;;
+  *"Metal Shader Converter not found"*) echo "FAIL: Linux checked the dylib: $out" >&2; exit 1 ;;
 esac
 
 # A Mac with the dylib (named or at the default): the gates run.
@@ -54,7 +54,7 @@ case "$out" in
   *) echo "FAIL: Darwin with the dylib did not run the gates: $out" >&2; exit 1 ;;
 esac
 case "$out" in
-  *"no Metal Shader Converter"*) echo "FAIL: Darwin with the dylib still failed: $out" >&2; exit 1 ;;
+  *"Metal Shader Converter not found"*) echo "FAIL: Darwin with the dylib still failed: $out" >&2; exit 1 ;;
 esac
 
 echo "verify msc check: ok"

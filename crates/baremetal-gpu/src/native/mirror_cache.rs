@@ -2,10 +2,44 @@
 //! backend allocation and reproduces the host's auxiliary tables and lifetime tracking too.
 use super::*;
 
+pub(super) use super::super::command_verify::PrepMode;
+pub use baremetal_backend::guest_descriptor::{GuestCompactJob, GuestFeedback, GuestJob};
+
 /// Native descriptor snapshots, kept here so the platform-neutral backend API need not change.
 /// A snapshot owns everything needed to replay the entry after its original slot is overwritten.
 pub trait DescriptorBackend: GraphicsBackend {
     type Descriptor;
+    /// Collects completed feedback before the host stages this submission's slots.
+    fn take_guest_feedback(&self, _heap: &Self::Heap) -> GuestFeedback {
+        GuestFeedback::default()
+    }
+
+    /// Queues translation for the next submission and returns any immediate CPU fallbacks.
+    fn translate_guest(&self, _heap: &Self::Heap, job: &GuestJob<'_, Self::Buffer>) -> Vec<u32> {
+        job.entries.iter().map(|entry| entry.index).collect()
+    }
+
+    /// Queues compact translation for validated GPU-owned slots. Returns `None` when the backend
+    /// only supports the full [`GuestJob`] path.
+    fn translate_guest_compact(
+        &self,
+        _heap: &Self::Heap,
+        _job: &GuestCompactJob<'_, Self::Buffer>,
+    ) -> Option<Vec<u32>> {
+        None
+    }
+
+    /// Releases backend ownership of overwritten slots without clearing argument words.
+    fn release_entries(&self, heap: &Self::Heap, indices: &[usize]) {
+        for &index in indices {
+            self.clear_entry(heap, index);
+        }
+    }
+
+    /// Raw argument words, where the backend exposes the descriptor layout used by batch check.
+    fn argument_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
+        None
+    }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
@@ -13,6 +47,25 @@ pub trait DescriptorBackend: GraphicsBackend {
 #[cfg(target_os = "macos")]
 impl DescriptorBackend for baremetal_metal::metal::Metal {
     type Descriptor = baremetal_metal::gfx::Descriptor;
+    fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
+        Some(heap.argument_words(index))
+    }
+    fn take_guest_feedback(&self, heap: &Self::Heap) -> GuestFeedback {
+        baremetal_metal::metal::Metal::take_guest_feedback(self, heap)
+    }
+    fn translate_guest(&self, heap: &Self::Heap, job: &GuestJob<'_, Self::Buffer>) -> Vec<u32> {
+        baremetal_metal::metal::Metal::translate_guest(self, heap, job)
+    }
+    fn translate_guest_compact(
+        &self,
+        heap: &Self::Heap,
+        job: &GuestCompactJob<'_, Self::Buffer>,
+    ) -> Option<Vec<u32>> {
+        Some(baremetal_metal::metal::Metal::translate_guest_compact(self, heap, job))
+    }
+    fn release_entries(&self, heap: &Self::Heap, indices: &[usize]) {
+        baremetal_metal::metal::Metal::release_entries(self, heap, indices);
+    }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)
     }
@@ -68,8 +121,8 @@ pub(super) struct CachedMirror<E> {
     twin_srv: Option<usize>,
     depth_srv: Option<usize>,
     stride: u32,
-    /// The view-stride table's minimum LOD clamp word (`descriptors::min_lod_word`).
-    min_lod: u32,
+    /// The image metadata word (`descriptors::image_word`).
+    image_word: u32,
     address: [u32; 8],
 }
 
@@ -80,6 +133,63 @@ impl<E> CachedMirror<E> {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    /// A successful quick write clears this state and publishes its stamp last. General mirrors
+    /// remove or replace the stamp before installing any of it. Promotion needs a pending bit,
+    /// which a quick buffer never sets. The stamp stays valid for cleanup across record changes.
+    #[inline]
+    pub(super) fn skip_quick_buffer_cleanup(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        if self.quick_buffer_cleanup == PrepMode::Off
+            || !heap.mirrored.borrow().get(&index).is_some_and(|s| s.quick_buffer)
+        {
+            return false;
+        }
+        if self.quick_buffer_cleanup == PrepMode::On {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            frame_time::count(Metric::QuickBufferCleanupCompared, 1);
+            if !Self::quick_buffer_metadata_empty(heap, index) {
+                frame_time::count(Metric::QuickBufferCleanupMismatch, 1);
+            }
+        }
+        false
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn quick_buffer_metadata_empty(heap: &NativeHeap<B>, index: usize) -> bool {
+        !heap.spanned.borrow().contains_key(&index)
+            && !heap.unmapped.borrow().contains_key(&index)
+            && !heap.shows_own_at(index)
+            && !heap.twin_uavs.borrow().contains_key(&index)
+            && !heap.twin_srvs.borrow().contains_key(&index)
+            && !heap.depth_srvs.borrow().contains_key(&index)
+            && !heap.typed_pending.borrow().has_slot_metadata(index)
+            && heap.shown(index).is_none()
+    }
+
+    #[inline]
+    pub(super) fn pool_mapping_signature(&self, mapping: &Mapping, generation: u64) -> Option<u64> {
+        if !self.follow_pool_views {
+            return None;
+        }
+        if self.pool_map_signature == PrepMode::On {
+            return Some(PoolTable::single_mapping_signature(mapping));
+        }
+        let old = self.memory.signature(mapping.at, mapping.len);
+        if self.pool_map_signature == PrepMode::Verify && generation == self.memory.generation() {
+            #[cfg(target_os = "macos")]
+            {
+                frame_time::count(Metric::PoolMapSignatureCompared, 1);
+                if old != Some(PoolTable::single_mapping_signature(mapping)) {
+                    frame_time::count(Metric::PoolMapSignatureMismatch, 1);
+                }
+            }
+        }
+        old
+    }
+
     /// Eviction/release must let cached allocations go too, even if the record is never read
     /// again. Multi-resource stamps use the global epoch and cannot outlive any release.
     pub(super) fn forget_cached_resource(&self, key: usize) {
@@ -90,7 +200,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
     }
 
-    pub(super) fn cached_mirror(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<(), Miss> {
+    pub(super) fn forget_stale_spans(&self) {
+        let spans = self.spans.borrow();
+        self.mirror_cache.borrow_mut().retain(|record, c| {
+            let keep = !c.span.is_some_and(|(key, version)| {
+                spans.get(&key).is_none_or(|s| s.version != version)
+            });
+            self.note_cache_removal(*record, keep);
+            keep
+        });
+    }
+
+    pub(super) fn cached_mirror(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        memory: u64,
+        epoch: u64,
+        promote_typed: bool,
+    ) -> Result<(), Miss> {
         if !self.cache_mirrors { return Err(Miss::Disabled); }
         let mut cache = self.mirror_cache.borrow_mut();
         let Some(c) = cache.get_mut(&record) else {
@@ -104,12 +233,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Err(Miss::Stale);
         }
         self.observe_cache_record(record);
-        self.backend.write_descriptor(&heap.heap, index, &c.entry);
+        let direct_typed = if promote_typed && let Some((entry, typed)) = &c.typed {
+            self.backend.write_descriptor(&heap.heap, index, entry);
+            self.typed_views.set(self.typed_views.get() + u64::from(*typed));
+            true
+        } else {
+            self.backend.write_descriptor(&heap.heap, index, &c.entry);
+            false
+        };
         if let Some(pages) = &*heap.addresses.borrow() {
             pages.write_at(8 * index, &c.address);
         }
         if let Some(pages) = &*heap.strides.borrow() {
-            Self::write_stride_words(pages, index, c.stride, c.min_lod);
+            Self::write_stride_words(pages, index, c.stride, c.image_word);
         }
         if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); }
         if let Some(title) = c.title {
@@ -122,7 +258,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(key) = c.twin_srv { heap.twin_srvs.borrow_mut().insert(index, key); }
         if let Some(key) = c.depth_srv { heap.depth_srvs.borrow_mut().insert(index, key); }
         heap.shows(index, c.image);
-        heap.typed_pending.borrow_mut().set(index, c.pending.0, c.pending.1);
+        {
+            let mut tp = heap.typed_pending.borrow_mut();
+            if !direct_typed && (c.pending.0 || c.pending.1) {
+                tp.set(index, c.pending.0, c.pending.1);
+            } else if tp.has_slot_metadata(index) {
+                tp.set(index, false, false);
+            }
+        }
         heap.mark_mirrored(index, (*c.stamp).clone());
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
@@ -146,7 +289,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_srv: heap.twin_srvs.borrow().get(&index).copied(),
             depth_srv: heap.depth_srvs.borrow().get(&index).copied(),
             stride: self.stride_word(Some(view)),
-            min_lod: super::super::descriptors::min_lod_word(view, &self.resources.borrow()),
+            image_word: self.image_word(view),
             address: self.address_words(Some(view)),
         };
         let mut cache = self.mirror_cache.borrow_mut();

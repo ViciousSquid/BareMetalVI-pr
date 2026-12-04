@@ -9,11 +9,11 @@
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
+use baremetal_backend::guest_descriptor::VIEW_TAG;
 
-#[cfg(windows)]
-pub(crate) mod host;
 // Also built for tests, which run where `host` cannot.
 pub(crate) mod paged;
+pub(crate) mod reclaim;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -54,17 +54,6 @@ pub(crate) struct Heap {
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub(crate) start: u64,
     memory: Option<Memory>,
-    /// Shader-visible view and sampler heaps get a host heap with the same
-    /// descriptor order when a draw first uses them (decision 0007, step
-    /// 3); slots written before wait in `pending`.
-    #[cfg(windows)]
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
-    #[cfg(windows)]
-    pending: std::sync::Mutex<Vec<u32>>,
-    /// A shader-visible heap in the title's memory, tracked: the title also
-    /// copies descriptors into it itself, as bytes (`sync_heaps`).
-    #[cfg(windows)]
-    written: Option<crate::watch::Tracked>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -78,247 +67,11 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
-    /// The host heap, made on first use from what the title wrote so far.
-    /// Made late because a host view heap the size of the title's
-    /// costs over 100 MB of commit, which its boot needs for its page pool.
-    #[cfg(windows)]
-    pub(crate) fn host(&self) -> Option<&host::HostHeap> {
-        if let Some(h) = self.host.get() {
-            return h.as_ref();
-        }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
-        {
-            return None;
-        }
-        // Submissions held off while a view heap is made and filled
-        // (`Host::quiet`), from before `pending` is taken: `mirror` waits
-        // for that with `SHADER_HEAPS` read-held.
-        let _quiet = (self.desc.kind == VIEWS_KIND)
-            .then(|| crate::host::host()?.quiet())
-            .flatten();
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // A recorder can take the fast path as soon as the OnceLock is
-        // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-            .as_ref()
-    }
-
-    /// The descriptor index of `handle` in this heap, if it lies in it.
-    pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
-        let at = handle.checked_sub(self.start)?;
-        let index = at / step;
-        (index < u64::from(self.desc.count)).then_some(index as u32)
-    }
 }
 
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
-
-/// Shader-visible heaps by address range, for mirroring descriptor writes:
-/// start, end, heap. Read-locked by everything but making and dropping a
-/// heap: title threads writing views (`mirror`) no longer wait for a
-/// submission's heap sync or the views it makes (45-140 ms a frame in the
-/// world); the host heaps serialize their slots themselves.
-#[cfg(windows)]
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
-
-/// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
-/// so `Heap::drop` cannot free the heap concurrently.
-#[cfg(windows)]
-fn mirror(handle: u64) {
-    #[cfg(feature = "diagnostics")]
-    let waited = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MirrorWaitUs);
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "diagnostics")]
-    drop(waited);
-    let Some(&(_, _, at)) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
-    else {
-        return;
-    };
-    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
-    // the `SHADER_HEAPS` lock we hold here.
-    let heap = unsafe { &*(at as *const Heap) };
-    let Some(index) = heap.index(handle) else {
-        return;
-    };
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        None => pending.push(index),
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                host.mirror(index, handle, false);
-            }
-        }
-    }
-}
-
-/// Mirrors what the title wrote into its shader-visible heaps without a
-/// call: the title copies descriptors (our records) into its heap
-/// as bytes, so only a change of its memory shows them. Each slot of a page
-/// written since the last sync is made again if its record changed (in the
-/// world 1,300-14,400 slots a frame, against a few hundred views made by
-/// calls). Called before each submission: shaders take descriptors from the
-/// heap at indices in their data, where a slot never mirrored reads nothing.
-#[cfg(windows)]
-pub(crate) fn sync_heaps() {
-    // Held throughout: a heap is not dropped while its slots are made.
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(start, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(written), Some(step)) =
-            (heap.host.get(), &heap.written, increment(heap.desc.kind))
-        else {
-            continue;
-        };
-        let step = u64::from(step);
-        for (from, to) in written.take(start as usize, usize::MAX) {
-            // By page: one with nothing mapped (the title unmaps heap pages
-            // too) holds no records.
-            let page_size = crate::watch::PAGE;
-            for page in (from & !(page_size - 1)..to).step_by(page_size) {
-                let (page, end) = (page.max(from), (page + page_size).min(to));
-                if !crate::host::read_into(page as *const u8, &mut [0u8; 4]) {
-                    continue;
-                }
-                let (first, last) = ((page as u64 - start) / step, (end as u64 - start).div_ceil(step));
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(
-                    crate::copystat::C::SyncSlots,
-                    last.min(u64::from(heap.desc.count)).saturating_sub(first),
-                );
-                host.sync_slots(first as u32, last.min(u64::from(heap.desc.count)) as u32, start, step);
-            }
-        }
-    }
-}
-
-/// Makes the views of slots `slots` that were left null (textures the title
-/// placed itself, textures given up) in every shader-visible view heap, now
-/// that shaders read them (`crate::shadow::take_reads`), and stamps what
-/// they view as used (`crate::resource::evict`).
-#[cfg(windows)]
-pub(crate) fn make_read(slots: &[u32]) {
-    // The placed textures those slots view are made first, without the
-    // heaps' lock, which every title thread writing a view waits on (making
-    // a texture takes up to milliseconds; title threads waited 1-6 s a frame,
-    // runs evict2, noevict1). They are never released, so they outlive it;
-    // the lock is held only to look the slots up and to make the views.
-    let placed: Vec<View> = {
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-        heaps
-            .iter()
-            // SAFETY: registered heaps are live (removed when dropped).
-            .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
-            .filter(|heap| heap.desc.kind == VIEWS_KIND)
-            .filter_map(|heap| heap.host.get()?.as_ref().map(|host| (heap, host)))
-            .flat_map(|(heap, host)| slots.iter().filter(|&&i| i < heap.desc.count).filter_map(|&i| host.unmade_placed(i)))
-            .collect()
-    };
-    #[cfg(test)]
-    tests::while_making(slots);
-    // Several at a time (each a committed texture; hundreds in a new shot,
-    // 7 % of the submitting thread when made one by one, run evict5).
-    crate::texture::in_parallel(placed.len(), |i| {
-        let _ = host::placed_texture(&placed[i]);
-    });
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(start, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
-            continue;
-        };
-        if heap.desc.kind != VIEWS_KIND {
-            continue;
-        }
-        for &i in slots.iter().filter(|&&i| i < heap.desc.count) {
-            host.mirror(i, start + u64::from(i) * u64::from(step), true);
-            host.stamp_read(i);
-        }
-    }
-}
-
-/// The host textures (raw pointers) that slots `slots` of the
-/// shader-visible view heaps view.
-#[cfg(windows)]
-pub(crate) fn read_textures(slots: &[u32]) -> std::collections::HashSet<usize> {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut textures = std::collections::HashSet::new();
-    for &(_, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        if let (Some(Some(host)), VIEWS_KIND) = (heap.host.get(), heap.desc.kind) {
-            textures.extend(host.textures_at(slots));
-        }
-    }
-    textures
-}
-
-/// Every shader-visible view heap's slots viewing one of the host textures
-/// `textures` (raw pointers) are left null, made again when read
-/// (`crate::resource::evict` gives those textures up).
-#[cfg(windows)]
-pub(crate) fn evict(textures: &std::collections::HashSet<usize>) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(_, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        if let (Some(Some(host)), VIEWS_KIND) = (heap.host.get(), heap.desc.kind) {
-            host.evict(textures);
-        }
-    }
-}
-
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-#[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(first, n);
-    }
-}
-
-/// Runs `f` on the host heap behind the title heap at `heap` while that
-/// heap cannot be released; None if it is gone or has no host heap.
-#[cfg(windows)]
-pub(crate) fn with_host<R>(heap: usize, f: impl FnOnce(&host::HostHeap) -> R) -> Option<R> {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if !heaps.iter().any(|&(_, _, h)| h == heap) {
-        return None;
-    }
-    // SAFETY: registered heaps are live (removed when dropped, which waits
-    // for the lock we hold).
-    let host = unsafe { &*(heap as *const Heap) }.host.get()?.as_ref()?;
-    Some(f(host))
-}
-
-#[cfg(windows)]
-impl Drop for Heap {
-    fn drop(&mut self) {
-        let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
-    }
-}
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
@@ -351,14 +104,46 @@ impl RtvRecord {
         self.described == 0 || (matches!(self.desc[1], 1 | 3) && self.desc[3] == 0)
     }
 
+    /// The mip and array range named by a single-sampled depth attachment.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn native_dsv_subresource(
+        &self,
+        dimension: baremetal_formats::texture::Dimension,
+        layers: u32,
+        mips: usize,
+        samples: u32,
+    ) -> Option<(usize, usize, usize)> {
+        use baremetal_formats::texture::Dimension::{Tex1d, Tex2d};
+        if samples != 1 || !matches!(dimension, Tex1d | Tex2d) {
+            return None;
+        }
+        if self.described == 0 {
+            return Some((0, 0, 1));
+        }
+        let (mip, first, count) = match (dimension, self.desc) {
+            (Tex1d, [_, 1, _, mip, ..]) | (Tex2d, [_, 3, _, mip, ..]) => (mip, 0, 1),
+            (Tex1d, [_, 2, _, mip, first, count]) | (Tex2d, [_, 4, _, mip, first, count]) => (mip, first, count),
+            _ => return None,
+        };
+        let available = layers.checked_sub(first)?;
+        let count = if count == u32::MAX { available } else { count };
+        (count > 0 && count <= available && (mip as usize) < mips)
+            .then_some((mip as usize, first as usize, count as usize))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn writable_dsv_planes(&self) -> u32 {
+        if self.described == 0 { 3 } else { !self.desc[2] & 3 }
+    }
+
     /// The format the view names (0: the resource's own).
     #[cfg(target_os = "macos")]
     pub(crate) fn format(&self) -> u32 {
         if self.described == 0 { 0 } else { self.desc[0] }
     }
 
-    /// The mip and slice a native color attachment can represent. A null description keeps
-    /// the existing base attachment. Explicit views must select a single supported subresource.
+    /// The mip and slice range a native color attachment can represent. A null description keeps
+    /// the existing base attachment. Explicit views must select supported subresources.
     #[cfg(target_os = "macos")]
     pub(crate) fn native_rtv_subresource(
         &self,
@@ -366,73 +151,43 @@ impl RtvRecord {
         layers: u32,
         mips: usize,
         samples: u32,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, usize, usize)> {
         use baremetal_formats::texture::Dimension::{Tex1d, Tex2d, Tex3d};
 
         if self.described == 0 {
-            return Some((0, 0));
+            return Some((0, 0, 1));
         }
         if samples != 1 {
             return None;
         }
-        let (mip, slice) = match self.desc {
+        let (mip, slice, count) = match self.desc {
             // D3D12_RTV_DIMENSION_TEXTURE1D / TEXTURE1DARRAY.
-            [_, 2, mip, ..] if dimension == Tex1d => (mip, 0),
-            [_, 3, mip, slice, 1, _] if dimension == Tex1d => (mip, slice),
+            [_, 2, mip, ..] if dimension == Tex1d => (mip, 0, 1),
+            [_, 3, mip, slice, 1, _] if dimension == Tex1d => (mip, slice, 1),
             // TEXTURE2D / TEXTURE2DARRAY. The native attachment uses plane zero.
-            [_, 4, mip, 0, ..] if dimension == Tex2d => (mip, 0),
-            [_, 5, mip, slice, 1, 0] if dimension == Tex2d => (mip, slice),
+            [_, 4, mip, 0, ..] if dimension == Tex2d => (mip, 0, 1),
+            [_, 5, mip, slice, 1, 0] if dimension == Tex2d => (mip, slice, 1),
+            [_, 5, mip, slice, count, 0]
+                if dimension == Tex2d && baremetal_core::switch_on!(baremetal_core::switches::RTV_VIEWS) =>
+            {
+                let available = layers.checked_sub(slice)?;
+                let count = if count == u32::MAX { available } else { count };
+                if count == 0 || count > available {
+                    return None;
+                }
+                (mip, slice, count)
+            }
             // A 3D RTV based at mip 0 and W slice 0 keeps the existing base-plane attachment.
             [_, 8, 0, 0, size, _]
                 if dimension == Tex3d && (size == u32::MAX || (1..=layers).contains(&size)) =>
             {
-                (0, 0)
+                (0, 0, 1)
             }
             _ => return None,
         };
-        (slice < layers && (mip as usize) < mips).then_some((mip as usize, slice as usize))
+        (slice < layers && (mip as usize) < mips).then_some((mip as usize, slice as usize, count as usize))
     }
 
-    /// The view description in the host's type (the same layout).
-    #[cfg(windows)]
-    pub(crate) fn desc(
-        &self,
-    ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 4;
-        self.host_desc(TEXTURE_2D)
-    }
-
-    /// The depth view description in the host's type (the same layout).
-    #[cfg(windows)]
-    pub(crate) fn depth_desc(
-        &self,
-    ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 3;
-        self.host_desc(TEXTURE_2D)
-    }
-
-    /// The description words as a host type, the format as the host has it.
-    /// Without one, a typeless host copy gets a 2D view (`dimension`) in
-    /// the title's format, which the host needs spelled out.
-    #[cfg(windows)]
-    fn host_desc<T>(&self, dimension: u32) -> Option<T> {
-        assert!(size_of::<T>() <= size_of::<[u32; 6]>());
-        let mut words = if self.described != 0 {
-            self.desc
-        } else {
-            [
-                crate::resource::view_format(self.resource)?,
-                dimension,
-                0,
-                0,
-                0,
-                0,
-            ]
-        };
-        words[0] = crate::resource::pc_format(words[0]);
-        // SAFETY: both host view descriptions are 24 bytes in this layout.
-        Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
-    }
 }
 
 /// Device method: records the view at `handle` (descriptor memory).
@@ -501,8 +256,9 @@ pub(crate) enum View {
 /// old one go stale instead of naming whatever is made at the same address
 /// next.
 /// shortcut: views without a resource object (constant buffers, memory
-/// views, samplers) are kept for the run; they are bounded by the title's
-/// memory and sampler states.
+/// views, samplers) are kept for the run. Memory views and constant buffers
+/// at moving addresses grow it without bound (#53); `reclaim` frees them
+/// when no view heap names them, behind `BAREMETAL_VIEWS_RECLAIM`.
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
@@ -510,6 +266,7 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    reclaim: reclaim::Marks,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -517,9 +274,8 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    reclaim: reclaim::Marks::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
-
 impl View {
     /// The resource objects the view names.
     fn resources(&self) -> [usize; 2] {
@@ -553,7 +309,45 @@ pub(crate) fn view_realize(view: &View) -> CreatedRealize {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn guest_mode() -> crate::native::GuestMode {
+    static MODE: std::sync::OnceLock<crate::native::GuestMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| crate::native::GuestMode::read(&baremetal_core::switches::GUEST_DESCRIPTORS))
+}
+
+#[cfg(target_os = "macos")]
+fn write_guest_words(handle: u64, view: &View, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
+    let words = crate::native::descriptors::guest_words(
+        view,
+        |r| crate::resource::buffer_base(r as This),
+        crate::resource::owned_buffer_address,
+    );
+    // SAFETY: the caller's slot holds 32 bytes for views and 16 bytes for samplers.
+    unsafe {
+        let tail = (handle as *mut u8).add(12);
+        if sampler {
+            tail.cast::<u32>().write_unaligned(0);
+        } else {
+            tail.cast::<[u32; 5]>().write_unaligned(words);
+        }
+    }
+}
+
 pub(crate) fn record(handle: u64, view: View) {
+    #[cfg(target_os = "macos")]
+    let guest = guest_mode() != crate::native::GuestMode::Off;
+    #[cfg(not(target_os = "macos"))]
+    let guest = false;
+    record_with_guest(handle, view, guest);
+}
+
+pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = guest;
     if handle == 0 {
         return;
     }
@@ -561,7 +355,15 @@ pub(crate) fn record(handle: u64, view: View) {
         kit_view(&view);
     }
     #[cfg(target_os = "macos")]
-    let realize = view_realize(&view);
+    let realize = {
+        write_guest_words(handle, &view, guest);
+        view_realize(&view)
+    };
+    let swept = reclaim::on() && reclaim::reclaimable(&view);
+    if swept {
+        reclaim::note_handle(handle);
+    }
+    let mut due = false;
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match views.index.get(&view) {
         Some(&i) => i,
@@ -579,17 +381,19 @@ pub(crate) fn record(handle: u64, view: View) {
             for r in view.resources().into_iter().filter(|&r| r != 0) {
                 views.by_resource.entry(r).or_default().push(i);
             }
+            due = swept && reclaim::made();
             views.index.insert(view, i);
             i
         }
     };
+    if swept {
+        views.reclaim.touch(i);
+    }
     let generation = views.list[i as usize].1;
     let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     drop(views);
-    #[cfg(windows)]
-    mirror(handle);
     #[cfg(target_os = "macos")]
     {
         let mut record = [0u8; 12];
@@ -597,6 +401,9 @@ pub(crate) fn record(handle: u64, view: View) {
         record[4..8].copy_from_slice(&words[1].to_ne_bytes());
         record[8..12].copy_from_slice(&words[2].to_ne_bytes());
         crate::native::glue::mirror_created(handle, record, realize);
+    }
+    if due {
+        reclaim::sweep();
     }
 }
 
@@ -629,37 +436,12 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
-/// The view of entry `i` if `generation` is still its own.
-#[cfg(windows)]
-fn view_at(i: u32, generation: u32) -> Option<View> {
+/// `f` over the view table's entries and its count of free ones, under its lock (the memory
+/// trace, `native::textures::memory_trace`).
+#[cfg(target_os = "macos")]
+pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize) -> R) -> R {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    (*current == generation).then(|| view.clone())
-}
-
-/// For each record (tag, index, generation): whether it names a view that
-/// is current, as [`view_at`] would find it (one lock for them all).
-fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    records
-        .iter()
-        .map(|&[tag, i, generation]| {
-            tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
-        })
-        .collect()
-}
-
-/// For each record (tag, index, generation): the view it names if that is current, as [`view`]
-/// would find it at the record's slot (one lock for them all).
-pub(crate) fn views_of(records: &[[u32; 3]]) -> Vec<Option<View>> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    records
-        .iter()
-        .map(|&[tag, i, generation]| {
-            let (view, current) = views.list.get(i as usize)?;
-            (tag == VIEW_TAG && *current == generation).then(|| view.clone())
-        })
-        .collect()
+    f(&views.list, views.free.len())
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -859,10 +641,6 @@ fn copy_range(count: u32, dst: u64, src: u64, kind: u32) -> Option<(u64, u32, u6
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
-        #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
-        }
         return Some((dst, count, step));
     }
     None
@@ -984,28 +762,18 @@ pub(crate) extern "system" fn create_heap(
         desc,
         start,
         memory,
-        #[cfg(windows)]
-        host: std::sync::OnceLock::new(),
-        #[cfg(windows)]
-        pending: Default::default(),
-        #[cfg(windows)]
-        written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
-            .flatten(),
     });
-    #[cfg(windows)]
-    if visible {
-        let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.push((start, start + size, at));
-    }
     #[cfg(target_os = "macos")]
     if visible {
         crate::native::glue::heap_created(start, desc.kind == SAMPLERS, desc.count as usize, !placed);
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     let _ = visible;
-    object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
+    let hr = object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out);
+    if hr == object::S_OK && desc.kind == VIEWS_KIND {
+        reclaim::heap_made(start, size, placed);
+    }
+    hr
 }
 
 /// A shader-visible view (or sampler) heap of `count` descriptors the heap allocates.
@@ -1039,14 +807,15 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    #[cfg(target_os = "macos")]
-    if !this.is_null()
-        && object::refs(this) == 1
-        && let Some((start, ..)) = span(this)
-    {
-        crate::native::glue::heap_released(start);
-    }
-    object::release_boxed::<Heap>(this)
+    object::release_boxed_with::<Heap>(this, |h| {
+        if h.desc.kind == VIEWS_KIND {
+            reclaim::heap_released(h.start, u64::from(increment(VIEWS_KIND).unwrap_or(0)) * u64::from(h.desc.count.max(1)));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((start, ..)) = span(this) {
+            crate::native::glue::heap_released(start);
+        }
+    })
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
@@ -1187,35 +956,18 @@ pub(crate) mod tests {
             desc,
         };
         let whole_volume = explicit([28, 8, 0, 0, u32::MAX, 0]);
-        assert_eq!(whole_volume.native_rtv_subresource(Tex3d, 4, 2, 1), Some((0, 0)));
+        assert_eq!(whole_volume.native_rtv_subresource(Tex3d, 4, 2, 1), Some((0, 0, 1)));
         let base_volume = explicit([28, 8, 0, 0, 4, 0]);
-        assert_eq!(base_volume.native_rtv_subresource(Tex3d, 4, 2, 1), Some((0, 0)));
+        assert_eq!(base_volume.native_rtv_subresource(Tex3d, 4, 2, 1), Some((0, 0, 1)));
         assert_eq!(base_volume.native_rtv_subresource(Tex3d, 3, 2, 1), None);
         let nonbase_volume = explicit([28, 8, 0, 1, 1, 0]);
         assert_eq!(nonbase_volume.native_rtv_subresource(Tex3d, 4, 2, 1), None);
         let array_1d = explicit([28, 3, 1, 1, 1, 0]);
-        assert_eq!(array_1d.native_rtv_subresource(Tex1d, 2, 2, 1), Some((1, 1)));
+        assert_eq!(array_1d.native_rtv_subresource(Tex1d, 2, 2, 1), Some((1, 1, 1)));
         assert_eq!(array_1d.native_rtv_subresource(Tex2d, 2, 2, 1), None);
         let texture_2d = explicit([28, 4, 1, 0, 0, 0]);
         assert_eq!(texture_2d.native_rtv_subresource(Tex2d, 1, 2, 4), None);
-        assert_eq!(texture_2d.native_rtv_subresource(Tex2d, 2, 2, 1), Some((1, 0)));
-    }
-
-    /// Work to run while `make_read` makes the textures of a read slot (the
-    /// slot), outside the heaps' lock.
-    pub(crate) static WHILE_MAKING: std::sync::Mutex<Option<(u32, Work)>> = std::sync::Mutex::new(None);
-
-    /// The work [`WHILE_MAKING`] runs.
-    pub(crate) type Work = Box<dyn FnOnce() + Send>;
-
-    pub(crate) fn while_making(slots: &[u32]) {
-        let mut hook = WHILE_MAKING.lock().unwrap_or_else(|e| e.into_inner());
-        if hook.as_ref().is_some_and(|(slot, _)| slots.contains(slot))
-            && let Some((_, work)) = hook.take()
-        {
-            drop(hook);
-            work();
-        }
+        assert_eq!(texture_2d.native_rtv_subresource(Tex2d, 2, 2, 1), Some((1, 0, 1)));
     }
 
     use super::*;
@@ -1308,41 +1060,6 @@ pub(crate) mod tests {
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
-    }
-
-    /// A record the title copies into its shader-visible heap as bytes (no
-    /// call) is made on the host at the next sync, and only then.
-    #[cfg(windows)]
-    #[test]
-    fn records_copied_as_bytes_are_made_at_the_next_sync() {
-        let memory = crate::watch::tests::pool(1);
-        let desc = HeapDesc {
-            kind: SAMPLERS,
-            count: 64,
-            flags: SHADER_VISIBLE,
-            nodes: 1,
-        };
-        let mut h = std::ptr::null();
-        let placement = Placement {
-            address: memory as u64,
-            size: 64 * 16,
-        };
-        assert_eq!(create(desc, placement, &mut h), S_OK);
-        if let Some(host) = heap(h).host() {
-            // Our record, written where no heap sees it, then copied in.
-            let mut elsewhere = [0u64; 2];
-            let at = elsewhere.as_mut_ptr() as u64;
-            create_sampler(std::ptr::null(), &[21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0], at);
-            let slot = memory as u64 + 5 * 16;
-            // SAFETY: 16 bytes of each, ours; the heap's page is guarded
-            // (our handler opens it).
-            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, slot as *mut u8, 16) };
-            assert!(!host.made(5));
-            sync_heaps();
-            assert!(host.made(5), "made at the sync");
-        }
-        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
-        crate::watch::tests::free(memory);
     }
 
     /// The title places its shader-visible heap in its own memory

@@ -52,7 +52,7 @@ console        Series S
 @ESC@[2m2026-01-02T00:00:02.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::host: command dropped without a host pipeline key=0x55
 @ESC@[2m2026-01-02T00:00:02.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::host: command dropped without a host pipeline key=0x56
 @ESC@[2m2026-01-02T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=256 recorded=1
-@ESC@[2m2026-01-02T00:00:04.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame (BAREMETAL_CAPTURE_WORLD counts from it) frame=300 draws=812
+@ESC@[2m2026-01-02T00:00:04.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame frame=300 draws=812
 @ESC@[2m2026-01-02T00:00:06.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=320 recorded=1
 @ESC@[2m2026-01-02T00:00:10.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=384 recorded=1
 # stopped by --seconds

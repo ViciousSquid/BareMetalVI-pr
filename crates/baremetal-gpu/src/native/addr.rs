@@ -80,8 +80,16 @@ pub struct Pairs {
     pub epoch: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Searches of the pair list ([`Pairs::pair`]) this thread made.
+    static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Pairs {
     fn pair(&mut self, key: PairKey) -> Option<u32> {
+        #[cfg(test)]
+        SEARCHES.with(|n| n.set(n.get() + 1));
         let n = match self.keys.iter().rposition(|k| *k == Some(key)) {
             Some(n) => n,
             None => match self.keys.iter().position(Option::is_none) {
@@ -107,13 +115,17 @@ impl Pairs {
     }
 
     /// Pool `pool` was released: its pairs are free for other pools.
-    pub fn release(&mut self, pool: usize) {
-        for k in &mut self.keys {
+    /// Returns the 1-based pair indices that were cleared.
+    pub fn release(&mut self, pool: usize) -> Vec<u32> {
+        let mut freed = Vec::new();
+        for (idx, k) in self.keys.iter_mut().enumerate() {
             if k.is_some_and(|k| k.pool == pool) {
                 *k = None;
                 self.epoch += 1;
+                freed.push(idx as u32 + 1);
             }
         }
+        freed
     }
 
     /// The bytes of the pool a pair shows: from `chunk * CHUNK`, a chunk and a page long, as far
@@ -136,6 +148,10 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
     for _ in 0..BLOCK / 2 {
         words.extend([null, 0]);
     }
+    // The pages of a mapping share their pair a chunk (2 GiB) at a time: the last key's pair is
+    // kept instead of searching the list again for every 64 KiB page (a rebuild walks every mapped
+    // page; ~3.7 ms a world frame before). `Pairs::pair` changes nothing for a key it has.
+    let mut last: Option<(PairKey, Option<u32>)> = None;
     for m in maps {
         let from = m.at.next_multiple_of(PAGE);
         let end = (m.at + m.len) & !(PAGE - 1);
@@ -154,7 +170,15 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
                 len: m.pool_len,
                 chunk: pool_at / CHUNK,
             };
-            let Some(pair) = pairs.pair(key) else { continue };
+            let pair = match last {
+                Some((k, pair)) if k == key => pair,
+                _ => {
+                    let pair = pairs.pair(key);
+                    last = Some((key, pair));
+                    pair
+                }
+            };
+            let Some(pair) = pair else { continue };
             let l1 = (page >> 28) as usize;
             if words[l1] == 0 {
                 words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
@@ -167,6 +191,123 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
         }
     }
     words
+}
+
+/// Faster [`build`] that fills contiguous `(mapping, 2 GiB chunk, L1 block)` runs in a
+/// single pre-reserved allocation without per-64-KiB-page hash-key setup or `PairKey` lookups.
+pub fn build_fast(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
+    let mut words = Vec::new();
+    build_fast_into(maps, pairs, first, &mut words);
+    words
+}
+
+/// [`build_fast`] writing into a caller-supplied scratch buffer so repeated rebuilds reuse
+/// allocation capacity.
+pub fn build_fast_into(maps: &[Mapping], pairs: &mut Pairs, first: u32, words: &mut Vec<u32>) {
+    let null = pair_index(first, 0);
+    let mut l1_seen = [0u64; LEVEL_1 / 64];
+    for m in maps {
+        let from = m.at.next_multiple_of(PAGE);
+        let end = (m.at + m.len) & !(PAGE - 1);
+        if from >= end || (from >> 40) != 0 {
+            continue;
+        }
+        let eff_end = end.min(1u64 << 40);
+        let pool_avail = m.pool_len.saturating_sub(m.offset);
+        if pool_avail < PAGE {
+            continue;
+        }
+        let max_pool_end = m.at.saturating_add(pool_avail - PAGE) & !(PAGE - 1);
+        let run_end = eff_end.min(max_pool_end.saturating_add(PAGE));
+        if from >= run_end {
+            continue;
+        }
+        let l1_lo = (from >> 28) as usize;
+        let l1_hi = ((run_end - PAGE) >> 28) as usize;
+        for l1 in l1_lo..=l1_hi {
+            l1_seen[l1 >> 6] |= 1u64 << (l1 & 63);
+        }
+    }
+    let l1_count: usize = l1_seen.iter().map(|w| w.count_ones() as usize).sum();
+    let need = LEVEL_1 + (1 + l1_count) * BLOCK;
+    words.clear();
+    if words.capacity() < need {
+        words.reserve(need - words.capacity());
+    }
+    words.resize(LEVEL_1 + BLOCK, 0);
+    if null != 0 {
+        for dst in words[LEVEL_1..].chunks_exact_mut(2) {
+            dst[0] = null;
+        }
+    }
+
+    let mut last: Option<(PairKey, Option<u32>)> = None;
+    for m in maps {
+        let from = m.at.next_multiple_of(PAGE);
+        let end = (m.at + m.len) & !(PAGE - 1);
+        if from >= end || (from >> 40) != 0 {
+            continue;
+        }
+        let eff_end = end.min(1u64 << 40);
+        let pool_avail = m.pool_len.saturating_sub(m.offset);
+        if pool_avail < PAGE {
+            continue;
+        }
+        let max_pool_end = m.at.saturating_add(pool_avail - PAGE) & !(PAGE - 1);
+        let run_end = eff_end.min(max_pool_end.saturating_add(PAGE));
+        let mut page = from;
+        while page < run_end {
+            let pool_at = m.offset + (page - m.at);
+            let chunk = pool_at / CHUNK;
+            let key = PairKey {
+                pool: m.pool,
+                base: m.base,
+                len: m.pool_len,
+                chunk,
+            };
+            let pair = match last {
+                Some((k, pair)) if k == key => pair,
+                _ => {
+                    let pair = pairs.pair(key);
+                    last = Some((key, pair));
+                    pair
+                }
+            };
+            let next_pool_chunk = (chunk + 1) * CHUNK;
+            let pages_in_chunk = (next_pool_chunk - pool_at).div_ceil(PAGE);
+            let chunk_end = page.saturating_add(pages_in_chunk.saturating_mul(PAGE)).min(run_end);
+            let Some(pair) = pair else {
+                page = chunk_end;
+                continue;
+            };
+            let pair_word = pair_index(first, pair);
+            let base_word = (m.at as u32)
+                .wrapping_add((chunk * CHUNK) as u32)
+                .wrapping_sub(m.offset as u32);
+            while page < chunk_end {
+                let l1 = (page >> 28) as usize;
+                let l1_end = (((l1 as u64) + 1) << 28).min(chunk_end);
+                if words[l1] == 0 {
+                    words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
+                    let start = words.len();
+                    words.resize(start + BLOCK, 0);
+                    if null != 0 {
+                        for dst in words[start..].chunks_exact_mut(2) {
+                            dst[0] = null;
+                        }
+                    }
+                }
+                let start_slot = (page >> 16) as usize & 0xFFF;
+                let n_pages = ((l1_end - page) >> 16) as usize;
+                let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * start_slot;
+                for dst in words[at..at + 2 * n_pages].chunks_exact_mut(2) {
+                    dst[0] = pair_word;
+                    dst[1] = base_word;
+                }
+                page = l1_end;
+            }
+        }
+    }
 }
 
 /// A root SRV or UAV address as the translator's root views want it (`emit`, "Root SRVs and root
@@ -263,6 +404,18 @@ impl<B: ComputeBackend> Pages<B> {
     }
 
     pub fn ptr(&self) -> *mut u8 { self.ptr }
+
+    pub fn byte_len(&self) -> usize { self.len }
+
+    /// Whether the leading `words.len()` dwords already stored in this shared GPU buffer match
+    /// `words` bit-for-bit.
+    pub fn words_equal(&self, words: &[u32]) -> bool {
+        if words.len() * 4 > self.len {
+            return false;
+        }
+        // SAFETY: `words.len() * 4 <= self.len` in the host shared buffer owned by `self.buf`.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u32>(), words.len()) == words }
+    }
 
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees the old
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees each
@@ -381,6 +534,26 @@ mod tests {
         Some((key.pool, key.chunk * CHUNK + u64::from(offset)))
     }
 
+    /// A rebuild searches the pair list once a run of pages sharing a pair, not once a page, and
+    /// resolves the same: across a chunk boundary, and back to an earlier chunk.
+    #[test]
+    fn the_table_searches_the_pairs_once_a_chunk_run() {
+        let mut pairs = Pairs::default();
+        let maps = [
+            // 64 pages of chunk 0, then 2 pages either side of the 2 GiB boundary, then chunk 0 again.
+            map(0x10_0000_0000, 64 * PAGE, 1, 0x1_0000_0000, 0),
+            map(0x20_0000_0000, 2 * PAGE, 1, 0x1_0000_0000, CHUNK - PAGE),
+            map(0x30_0000_0000, PAGE, 1, 0x1_0000_0000, 0x10_0000),
+        ];
+        let before = SEARCHES.with(|n| n.get());
+        let words = build(&maps, &mut pairs, FIRST);
+        assert_eq!(SEARCHES.with(|n| n.get()) - before, 3, "a search a run of one pair (67 pages)");
+        assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + 63 * PAGE + 8), Some((1, 63 * PAGE + 8)));
+        assert_eq!(resolve(&words, &pairs, 0x20_0000_0000 + 4), Some((1, CHUNK - PAGE + 4)));
+        assert_eq!(resolve(&words, &pairs, 0x20_0000_0000 + PAGE + 4), Some((1, CHUNK + 4)));
+        assert_eq!(resolve(&words, &pairs, 0x30_0000_0000), Some((1, 0x10_0000)));
+    }
+
     #[test]
     fn a_page_resolves_to_its_pool_offset() {
         let mut pairs = Pairs::default();
@@ -483,5 +656,23 @@ mod tests {
         assert_eq!(resolve(&words, &pairs, 0x20_0000_0010), Some((999, 0x10)));
         assert_eq!(lookup(&words, 0x20_0000_0000).unwrap().0, pair_index(FIRST, 6));
         assert_eq!(pairs.keys.len(), PAIRS - 1);
+    }
+
+    #[test]
+    fn build_fast_matches_legacy_across_chunks_and_edges() {
+        let maps = vec![
+            // Unaligned start/end + truncated by pool_len
+            map(0x1000_4000, 0x4_C000, 1, 0x3_0000, 0x4000),
+            // Crossing a 2 GiB chunk boundary and an L1 boundary (256 MiB)
+            map(0x2000_0000, 0x1800_0000, 2, 0x1_0000_0000, 0x7F00_0000),
+            // Crossing 40-bit limit
+            map(0xFF_F000_0000, 0x2000_0000, 3, 0x4000_0000, 0),
+        ];
+        let mut p_legacy = Pairs::default();
+        let mut p_fast = Pairs::default();
+        let legacy = build(&maps, &mut p_legacy, FIRST);
+        let fast = build_fast(&maps, &mut p_fast, FIRST);
+        assert_eq!(fast, legacy);
+        assert_eq!(p_fast.keys, p_legacy.keys);
     }
 }

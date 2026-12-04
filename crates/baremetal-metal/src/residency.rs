@@ -1,10 +1,11 @@
 //! Allocation transitions shared by descriptor writes and CPU lifetime tests.
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 
 /// Change one entry's allocation. Equal allocations (including changed views of one buffer)
 /// need no count change. The returned last reference must be retained until reconciliation.
-pub(crate) fn replace<R: Clone>(
-    counts: &mut HashMap<usize, (usize, R)>,
+pub(crate) fn replace<R: Clone, S: BuildHasher>(
+    counts: &mut HashMap<usize, (usize, R), S>,
     old: Option<usize>,
     new: Option<(usize, &R)>,
 ) -> (bool, Option<(usize, R)>) {
@@ -25,10 +26,10 @@ pub(crate) fn replace<R: Clone>(
 
 /// Only the final desired membership reaches Metal. No allocation can be added and removed
 /// between two commits, even after A -> B -> A or many writes to the same ring slot.
-pub(crate) fn reconcile<R>(
-    counts: &HashMap<usize, (usize, R)>,
-    in_set: &mut HashSet<usize>,
-    retired: &HashMap<usize, R>,
+pub(crate) fn reconcile<R, S1: BuildHasher, S2: BuildHasher>(
+    counts: &HashMap<usize, (usize, R), S1>,
+    in_set: &mut HashSet<usize, S2>,
+    retired: &HashMap<usize, R, S1>,
     mut add: impl FnMut(&R),
     mut remove: impl FnMut(&R),
 ) -> (u64, u64) {

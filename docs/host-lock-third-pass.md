@@ -99,7 +99,7 @@ against the previous build.
 
 ## CPU measurements
 
-Release x86_64 under Rosetta, tracing off, recording backend, median of seven samples; the
+Release x86_64 under Rosetta (the host removed in #196), tracing off, recording backend, median of seven samples; the
 machine was busy, so runs vary by about 10%. "Before" is the starting tree measured in the
 same session. The recording backend's own entry write (a hash-map insert) is about 50 ns of
 every fresh-entry number, before and after.
@@ -117,7 +117,7 @@ The device-path "before" is the second pass's 670 to 740 ns case: one kernel rea
 general path per record. The repeated-view ring regressed in the second pass (190 to 232 ns)
 because fresh slots each allocated a stamp; stamps are now stored in the slot.
 
-Run with `cargo test --release --target x86_64-apple-darwin -p baremetal-gpu --lib --
+Run with `cargo test --release -p baremetal-gpu --lib --
 benchmark --ignored --nocapture --test-threads=1`.
 
 ## Tests
@@ -149,3 +149,33 @@ benchmark --ignored --nocapture --test-threads=1`.
   for the heap's life: about 117 MB if a two-million-entry heap is touched everywhere.
 - The Metal cost per entry (the three words, the slab) is not in the CPU benchmarks; only
   the Metal unit tests cover it. `hold_timer` itself was not reduced, only broken down.
+
+## Submission preparation besides the mirrors (#23)
+
+New `BAREMETAL_TRACE_FRAME_TIME` fields split what `execute` did outside `remirror`. A warm world
+frame on an M5 Pro (the Rosetta host removed in #196, Series S, 70 % save, ~12,000 commands, medians of 573 frames, traced):
+`execute` 128 ms = `prep` 96 (`remirror` 66, `typed` 10 of which `texbuf` 5 for ~2,300 Metal
+texture-buffer objects, `args` 11 of which `memory_table` 3.7, `note_written` 3.3, `more_records` 0.3)
++ `backend` 18 + `follow` 3.6 + `twin` 3.4 + `build` 2 + `refresh_spans` 1.8. Under the lock outside
+`execute`: `drain` 8.5 and `segments` 2.5.
+
+What the new fields time, under `TITLE` in a submission: `segments` taking the lists' segment
+snapshots in `glue::submit`; `drain` applying the deferred descriptor mirrors at each lock. Inside
+`prep`: `note_written` noting the views a dispatch writes; `typed` the typed-buffer promotion
+(`materialize_typed_buffers`), with `texbuf` the Metal texture-buffer objects it creates; `args` the
+translated root arguments with the vertex and index resolves, including `memory_table` and
+`memory_tables` (time and count of the memory shaders' page-table rebuilds); `more_records` the
+copies of an `ExecuteIndirect`'s other records.
+
+Two costs here were plain overhead, now gone with the same results:
+
+- `note_written` copied every view of a dispatch's tables (`descriptor::views_of`) into a vector under
+  the view-table mutex the title's threads also take, to keep the few unordered and writable placed
+  ones. It decodes them in place under one `view_records()` lock: 3.3 to 1.0 ms a frame.
+- The memory shaders' page table (`memory_table`, rebuilt about once a frame as the pool table changes)
+  looked each mapped 64 KiB page's pair up with a linear search of the 255-entry pair list. Pages share
+  their pair a 2 GiB chunk at a time, so `addr::build` keeps the last key's pair: 3.8 to 2.7 ms a frame.
+
+Raising the texture-buffer view bound (8,192 a pool buffer) does not help: the bound is never reached
+in a frame, and ring-allocated typed views start somewhere new each time (2,320 made at the default,
+1,900 with 65,536).

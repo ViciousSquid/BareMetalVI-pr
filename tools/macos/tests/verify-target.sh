@@ -1,7 +1,7 @@
 #!/bin/bash
-# verify.sh builds the HLE suite for x86_64-apple-darwin on a Mac and for the
-# host target elsewhere (the hostless build, #316). Game-free; stubs `uname`
-# and `rustup`.
+# verify.sh builds the HLE suite for the host target everywhere: native arm64
+# on a Mac, the hostless build elsewhere (#316). Game-free; stubs `uname` and
+# `rustup`.
 # Run: /bin/bash tools/macos/tests/verify-target.sh
 set -euo pipefail
 scripts=$(cd "$(dirname "$0")/.." && pwd)
@@ -29,8 +29,8 @@ check() { # check <fake-os> <expected-substring> <forbidden-substring>
   fi
 }
 
-# On a Mac the HLE suite is built for x86_64-apple-darwin.
-check Darwin "cargo test --target x86_64-apple-darwin -p baremetal-hle -p baremetal-loader -p baremetal" ""
+# On a Mac the HLE suite is built natively: no --target (Rosetta support was removed, #196).
+check Darwin "cargo test -p baremetal-hle -p baremetal-loader -p baremetal" "--target"
 # Elsewhere (Linux agents, #316) it runs for the host target: no --target.
 check Linux "cargo test -p baremetal-hle -p baremetal-loader -p baremetal" "--target"
 

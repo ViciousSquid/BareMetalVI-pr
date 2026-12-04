@@ -22,47 +22,18 @@
 //!    on, pass every thread start and end on to the attached images.
 //!
 //! On macOS there is no Windows loader: [`native`] maps, relocates and binds
-//! the image itself and runs it under Rosetta, with no Wine.
+//! the image itself and runs its recompiled arm64 code, with no Wine.
 
-#[cfg(windows)]
-mod crash;
-pub mod masked;
 #[cfg(target_os = "macos")]
 pub mod native;
 pub mod prepare;
-pub(crate) mod publish;
 pub mod resolve;
 pub mod resolution;
-pub mod rosetta_loops;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod stacks;
-#[cfg(windows)]
-mod threads;
-#[cfg(windows)]
-mod thunks;
-#[cfg(windows)]
-mod tls;
-#[cfg(windows)]
-mod windows;
 
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use crash::save_on_crash;
-#[cfg(windows)]
-pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
-};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{
     BindReport, ImportResolver, MissingImport, Provenance, Resolution, UnimplementedPolicy,
 };
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use stacks::{dump_stacks, dump_stacks_on_schedule};
-#[cfg(windows)]
-pub use threads::{disable_thread_calls, in_title_image};
-#[cfg(windows)]
-pub use thunks::unimplemented_call_count;
-#[cfg(windows)]
-pub use windows::{LoadedImage, WithTitleDlls, load, load_title_dll, load_title_dlls};
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;

@@ -30,7 +30,8 @@
 //! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 //! EXPRESS OR IMPLIED.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "texture_xor.rs"]
 mod xor_tables;
@@ -124,13 +125,20 @@ impl PipeConfig {
         })
     }
 
-    /// shortcut: assumed, not read from a console: eight pipes on four packers (the Series X: two
-    /// shader engines of two arrays). The Series S has fewer. Set the real value with
-    /// [`Layout::new_for`] when a captured texture says otherwise.
-    pub const DEFAULT: PipeConfig = PipeConfig {
+    /// Series X has 32 pipes and eight packers.
+    pub const SERIES_X: Self = Self {
+        pipes_log2: 5,
+        packers_log2: 3,
+    };
+
+    /// Series S has eight pipes and four packers.
+    pub const SERIES_S: Self = Self {
         pipes_log2: 3,
         packers_log2: 2,
     };
+
+    /// The historical default for callers without a console profile.
+    pub const DEFAULT: Self = Self::SERIES_S;
 }
 
 impl Default for PipeConfig {
@@ -235,11 +243,13 @@ pub struct Layout {
     pattern: &'static SwizzlePattern,
     /// The XOR modes' equations, by coordinate.
     xor: Option<Arc<Xor>>,
+    /// This surface's pipe-bank XOR, in address bits.
+    pipe_bank: u32,
 }
 
 /// The address equations of an XOR mode: each address bit of a block is the XOR of coordinate bits,
-/// so the block offset is `x[x] ^ y[y] ^ z[z]` (coordinates masked to the bits the equations read),
-/// less the bits the title's pipe-bank XOR flips.
+/// so the block offset before pipe-bank rotation is `x[x] ^ y[y] ^ z[z]` (coordinates masked
+/// to the bits the equations read).
 #[derive(Debug)]
 struct Xor {
     /// The equation of each address bit inside a block.
@@ -247,13 +257,11 @@ struct Xor {
     x: Vec<u32>,
     y: Vec<u32>,
     z: Vec<u32>,
-    /// Added to every block offset by XOR: the surface's pipe-bank XOR, in address bits.
-    pipe_bank: u32,
 }
 
 impl PartialEq for Xor {
     fn eq(&self, o: &Xor) -> bool {
-        self.bits == o.bits && self.pipe_bank == o.pipe_bank
+        self.bits == o.bits
     }
 }
 
@@ -263,7 +271,7 @@ const XOR_XY: usize = 1 << 12;
 const XOR_Z: usize = 1 << 9;
 
 impl Xor {
-    fn new(bits: Vec<xor_tables::Bit>, pipe_bank: u32) -> Xor {
+    fn new(bits: Vec<xor_tables::Bit>) -> Xor {
         let table = |axis: usize, n: usize| -> Vec<u32> {
             (0..n as u32)
                 .map(|c| {
@@ -279,7 +287,6 @@ impl Xor {
             y: table(1, XOR_XY),
             z: table(2, XOR_Z),
             bits,
-            pipe_bank,
         }
     }
 
@@ -289,7 +296,6 @@ impl Xor {
         self.x[x as usize & (XOR_XY - 1)]
             ^ self.y[y as usize & (XOR_XY - 1)]
             ^ self.z[z as usize & (XOR_Z - 1)]
-            ^ self.pipe_bank
     }
 }
 
@@ -322,6 +328,17 @@ fn xor_bits(row: [u16; 4], block_log2: u32) -> Vec<xor_tables::Bit> {
     bits.extend(xor_tables::NIBBLE4[r[3]]);
     bits.truncate(block_log2 as usize);
     bits
+}
+
+/// Keys come only from the fixed swizzle pattern rows and their block sizes.
+/// Every extent, mip chain and pipe-bank rotation using a row can share its lookup tables.
+fn shared_xor(row: [u16; 4], block_log2: u32) -> Arc<Xor> {
+    type Key = ([u16; 4], u32);
+    static TABLES: OnceLock<Mutex<HashMap<Key, Arc<Xor>>>> = OnceLock::new();
+    let mut tables = TABLES.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    tables.entry((row, block_log2))
+        .or_insert_with(|| Arc::new(Xor::new(xor_bits(row, block_log2))))
+        .clone()
 }
 
 type SwizzlePattern = [Vec<u32>; 3];
@@ -460,7 +477,7 @@ impl Layout {
         let bpe = u64::from(d.element_bytes);
         let align = 256 / d.element_bytes;
         let three_d = d.dimension == Dimension::Tex3d;
-        let mut mips = vec![];
+        let mut mips = Vec::with_capacity(d.mips as usize);
         let mut offset = 0;
         for i in (0..d.mips).rev() {
             let h = padded_dim(d.height, i, d.block);
@@ -490,6 +507,7 @@ impl Layout {
             mips,
             pattern: &EMPTY_PATTERN,
             xor: None,
+            pipe_bank: 0,
         }
     }
 
@@ -663,7 +681,7 @@ impl Layout {
             .then(|| {
                 let row = *xor_patterns(d.swizzle, thick)?
                     .get(config.row()? * 5 + element_log2 as usize)?;
-                Some(Arc::new(Xor::new(xor_bits(row, block_log2), 0)))
+                Some(shared_xor(row, block_log2))
             })
             .flatten();
         let addressable = !d.swizzle.xor() && d.samples == 1;
@@ -689,6 +707,7 @@ impl Layout {
             mips,
             pattern,
             xor,
+            pipe_bank: 0,
         }
     }
 
@@ -698,7 +717,7 @@ impl Layout {
     ///
     /// shortcut: no addressing for MSAA; render targets and depth are what the host renders, add it
     /// when a title copies into or out of one. The XOR modes depend on the GPU's pipe configuration
-    /// ([`PipeConfig`], assumed) and on the surface's pipe-bank XOR
+    /// ([`PipeConfig`]) and on the surface's pipe-bank XOR
     /// ([`Layout::with_pipe_bank_xor`], 0 unless set).
     pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.xor.is_some()
@@ -708,13 +727,12 @@ impl Layout {
     /// surface (in units of 256 bytes, the low bits of the descriptor's address), of which the
     /// pipe and bank bits count. Does nothing for modes without XOR.
     pub fn with_pipe_bank_xor(mut self, value: u32, config: PipeConfig) -> Layout {
-        if let Some(x) = &self.xor {
+        if self.xor.is_some() {
             let block_log2 = self.alignment.trailing_zeros();
             let pipes = config.pipes_log2;
             let bank_bits = block_log2.saturating_sub(8 + pipes + 2).min(3);
             let mask = ((1u32 << pipes) - 1) | (((1u32 << bank_bits) - 1) << (pipes + 2));
-            let flip = ((value & mask) << 8) & ((1 << block_log2) - 1);
-            self.xor = Some(Arc::new(Xor::new(x.bits.clone(), flip)));
+            self.pipe_bank = ((value & mask) << 8) & ((1 << block_log2) - 1);
         }
         self
     }
@@ -766,7 +784,7 @@ impl Layout {
         let [bw, bh, _] = self.block;
         let (x, y) = (x + m.tail.map_or(0, |t| t.x), y + m.tail.map_or(0, |t| t.y));
         let blocks = u64::from(y / bh) * u64::from(m.pitch / bw) + u64::from(x / bw);
-        (blocks << self.alignment.trailing_zeros()) + u64::from(xor.offset(x, y, z))
+        (blocks << self.alignment.trailing_zeros()) + u64::from(xor.offset(x, y, z) ^ self.pipe_bank)
     }
 
     /// The part of an address that depends on the row (and depth in a
@@ -816,10 +834,49 @@ impl Layout {
             linear.len(),
             row_pitch,
             depth_pitch,
+            None,
             |t, l, len| {
                 linear[l..][..len].copy_from_slice(&tiled[t..][..len]);
             },
         )
+    }
+
+    /// Detile block rows of a 2D mip into a buffer whose first row is `rows.start`.
+    pub fn detile_rows_band(
+        &self, tiled: &[u8], mip: u32, slice: u32, linear: &mut [u8],
+        row_pitch: usize, rows: std::ops::Range<u32>,
+    ) -> Result<(), Error> {
+        if self.desc.dimension != Dimension::Tex2d {
+            return Err(Error::Unsupported);
+        }
+        self.walk(tiled.len(), mip, slice, linear.len(), row_pitch, 0, Some(rows), |t, l, n| {
+            linear[l..][..n].copy_from_slice(&tiled[t..][..n]);
+        })
+    }
+
+    /// Conservative source spans for 2D row bands. Swizzled bands are aligned to a tile
+    /// row, so pipe-bank XOR moves bytes only within each band. Tail mips share the tail block.
+    pub fn row_band_sources(
+        &self, mip: u32, slice: u32,
+    ) -> impl Iterator<Item = (std::ops::Range<u32>, std::ops::Range<usize>)> + '_ {
+        let m = self.mips.get(mip as usize).filter(|_| {
+            self.desc.dimension == Dimension::Tex2d && self.addressable() && slice < self.slices
+        });
+        m.into_iter().flat_map(move |m| {
+            let base = (self.slice_size * u64::from(slice) + m.offset) as usize;
+            let rows = self.block[1].max(16);
+            let pitch = m.pitch as usize * self.desc.element_bytes as usize;
+            let tail = m.tail.is_some();
+            (0..m.height).step_by(if tail { m.height } else { rows } as usize).map(move |lo| {
+                if tail {
+                    (0..m.height, base..base + self.alignment as usize)
+                } else {
+                    let hi = (lo + rows).min(m.height);
+                    let end = hi.next_multiple_of(self.block[1]);
+                    (lo..hi, base + lo as usize * pitch..base + end as usize * pitch)
+                }
+            })
+        })
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -839,6 +896,7 @@ impl Layout {
             linear.len(),
             row_pitch,
             depth_pitch,
+            None,
             |t, l, len| {
                 tiled[t..][..len].copy_from_slice(&linear[l..][..len]);
             },
@@ -855,9 +913,14 @@ impl Layout {
         linear_len: usize,
         row_pitch: usize,
         depth_pitch: usize,
+        rows: Option<std::ops::Range<u32>>,
         mut copy: impl FnMut(usize, usize, usize),
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let rows = rows.unwrap_or(0..m.height);
+        if rows.is_empty() || rows.end > m.height {
+            return Err(Error::Invalid);
+        }
         let depth = m.depth;
         let first = if self.desc.dimension == Dimension::Tex3d {
             if slice != 0 {
@@ -875,7 +938,7 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
-        let slice_bytes = (m.height as usize - 1)
+        let slice_bytes = (rows.len() - 1)
             .checked_mul(row_pitch)
             .and_then(|offset| offset.checked_add(bytes))
             .ok_or(Error::TooSmall)?;
@@ -904,7 +967,7 @@ impl Layout {
                 .bits
                 .iter()
                 .enumerate()
-                .fold(xor.pipe_bank as usize, |acc, (i, b)| {
+                .fold(self.pipe_bank as usize, |acc, (i, b)| {
                     if b[1] != 0 || b[2] != 0 {
                         acc | (1usize << i)
                     } else {
@@ -948,13 +1011,13 @@ impl Layout {
                 let gz = first + z;
                 let (s, _) = self.split(gz);
                 let z_base = (u64::from(s) * self.slice_size + m.offset) as usize;
-                let z_xor = (xor.z[gz as usize & (XOR_Z - 1)] ^ xor.pipe_bank) as usize;
-                for y in 0..m.height {
+                let z_xor = (xor.z[gz as usize & (XOR_Z - 1)] ^ self.pipe_bank) as usize;
+                for y in rows.clone() {
                     let sy = y + ty;
                     let row_base =
                         z_base + (((u64::from(sy / bh) * pitch_blocks) << log2) as usize);
                     let yz_xor = (xor.y[sy as usize & (XOR_XY - 1)] as usize) ^ z_xor;
-                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    let linear_row = z as usize * depth_pitch + (y - rows.start) as usize * row_pitch;
                     match run_len {
                         Some(1) => copy_xor_runs::<1>(body, row_base, yz_xor, linear_row, &mut copy),
                         Some(2) => copy_xor_runs::<2>(body, row_base, yz_xor, linear_row, &mut copy),
@@ -997,8 +1060,8 @@ impl Layout {
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+            for y in rows.clone() {
+                let linear_row = z as usize * depth_pitch + (y - rows.start) as usize * row_pitch;
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy(tiled_row as usize, linear_row, bytes);
@@ -1123,6 +1186,11 @@ pub struct Texture {
 
 impl Texture {
     pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
+        Self::new_for(desc, PipeConfig::DEFAULT)
+    }
+
+    /// A texture layout for the selected GPU, including all of its planes.
+    pub fn new_for(desc: &TextureDesc, config: PipeConfig) -> Result<Texture, Error> {
         let f = format(desc.format).ok_or(Error::Invalid)?;
         let depth3d = if desc.dimension == Dimension::Tex3d {
             desc.depth_or_array
@@ -1154,10 +1222,10 @@ impl Texture {
         let mut planes = vec![Plane {
             offset: 0,
             stencil: false,
-            layout: Layout::new(&plane(f.bytes))?,
+            layout: Layout::new_for(&plane(f.bytes), config)?,
         }];
         if f.stencil {
-            let layout = Layout::new(&plane(1))?;
+            let layout = Layout::new_for(&plane(1), config)?;
             let offset = planes[0].layout.size.next_multiple_of(layout.alignment);
             planes.push(Plane {
                 offset,
@@ -1180,6 +1248,52 @@ impl Texture {
 mod tests {
     use super::*;
 
+    #[test]
+    fn render_xor_water_matches_both_consoles_with_padded_rows() {
+        // XCL's independent tiler digests, ported from readmet3xt-lab/foxhound (GPL-3.0), commit 467a5b5.
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X,
+        };
+        let pitch = 1040;
+        let mut linear = vec![0xfe; 255 * pitch + 1024];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                let at = y * pitch + 4 * x;
+                linear[at..at + 4].copy_from_slice(&((y * 256 + x) as u32).to_le_bytes());
+            }
+        }
+        for (config, expected) in [
+            (PipeConfig::SERIES_S, 0xc0e9_4c4e_1b16_af25),
+            (PipeConfig::SERIES_X, 0x4952_7ce7_01b6_e325),
+        ] {
+            let layout = Layout::new_for(&desc, config).unwrap();
+            assert!(layout.addressable());
+            let mut tiled = vec![0xbc; layout.size as usize];
+            layout.tile(&mut tiled, 0, 0, &linear, pitch, 256 * pitch).unwrap();
+            let digest = tiled.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            assert_eq!(digest, expected);
+            for y in 0..256 {
+                for x in 0..256 {
+                    let at = layout.offset(0, x, y, 0).unwrap() as usize;
+                    assert_eq!(&tiled[at..at + 4], &(y * 256 + x).to_le_bytes());
+                }
+            }
+            let mut round_trip = vec![0xfe; linear.len()];
+            layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 256 * pitch).unwrap();
+            assert_eq!(round_trip, linear);
+        }
+    }
+
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
         Desc {
             dimension: Dimension::Tex2d,
@@ -1191,6 +1305,60 @@ mod tests {
             block: 1,
             samples: 1,
             swizzle,
+        }
+    }
+
+    #[test]
+    fn xor_layouts_share_lookup_tables_across_extents_and_rotations() {
+        let mode = Swizzle::SW_64KB_R_X;
+        let first = Layout::new(&desc(128, 128, 1, 4, mode)).unwrap();
+        let second = Layout::new(&desc(256, 128, 2, 4, mode)).unwrap();
+        let rotated = first.clone().with_pipe_bank_xor(3, PipeConfig::SERIES_S);
+        let other_format = Layout::new(&desc(128, 128, 1, 2, mode)).unwrap();
+        let tables = first.xor.as_ref().unwrap();
+        assert!(Arc::ptr_eq(tables, second.xor.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(tables, rotated.xor.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(tables, other_format.xor.as_ref().unwrap()));
+        assert_ne!(first, rotated);
+        for (x, y) in [(0, 0), (31, 63), (127, 127)] {
+            let offset = first.offset(0, x, y, 0).unwrap();
+            assert_eq!(rotated.offset(0, x, y, 0).unwrap(), offset ^ 0x300);
+        }
+    }
+
+    #[test]
+    fn row_bands_match_full_detile_and_span_every_texel() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_D_X] {
+            for (block, bpe) in [(1, 4), (4, 16)] {
+                let layout = Layout::new(&Desc {
+                    depth: 2,
+                    block,
+                    ..desc(259, 513, 6, bpe, swizzle)
+                }).unwrap().with_pipe_bank_xor(3, PipeConfig::DEFAULT);
+                let tiled: Vec<u8> = (0..layout.size).map(|i| (i ^ (i >> 11)) as u8).collect();
+                for slice in 0..layout.slices {
+                    for (mip, m) in layout.mips.iter().enumerate() {
+                        let mip = mip as u32;
+                        let row_pitch = (m.width * bpe) as usize + 32;
+                        let mut whole = vec![0; row_pitch * m.height as usize];
+                        layout.detile(&tiled, mip, slice, &mut whole, row_pitch, 0).unwrap();
+                        let mut joined = Vec::new();
+                        for (rows, source) in layout.row_band_sources(mip, slice) {
+                            assert!(source.end <= tiled.len());
+                            for y in rows.clone() {
+                                for x in 0..m.width {
+                                    let at = layout.offset(mip, x, y, slice).unwrap() as usize;
+                                    assert!(source.start <= at && at + bpe as usize <= source.end);
+                                }
+                            }
+                            let mut band = vec![0; rows.len() * row_pitch];
+                            layout.detile_rows_band(&tiled, mip, slice, &mut band, row_pitch, rows).unwrap();
+                            joined.extend(band);
+                        }
+                        assert_eq!(joined, whole, "{swizzle:?}, slice {slice}, mip {mip}");
+                    }
+                }
+            }
         }
     }
 

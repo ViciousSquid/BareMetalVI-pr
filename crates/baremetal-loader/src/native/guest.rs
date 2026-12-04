@@ -89,7 +89,7 @@ pub fn is_title_code(address: usize) -> bool {
 }
 
 /// `_endthreadex`: ends the calling title thread. The arm64 host cannot yet abandon the guest and host frames
-/// below it (the Rosetta host leaves through its bridge frame), so the thread parks for good instead: its
+/// below it, so the thread parks for good instead: its
 /// thread-detach notices do not run and its result is not delivered.
 ///
 /// # Safety

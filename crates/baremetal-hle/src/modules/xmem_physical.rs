@@ -31,9 +31,6 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use baremetal_platform::mem::{self, PagePool, Protect, Window};
 
-#[cfg(windows)]
-use super::xmem::{commit_refused, on_wine};
-
 pub(super) const PAGE: usize = 64 << 10;
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -65,8 +62,8 @@ pub trait Observer: Send + Sync {
     /// A pool was allocated (`XMemAllocatePhysicalPages`), before any page of
     /// it is handed out.
     fn pool_created(&self, _pool: &PoolInfo) {}
-    /// Every page of the pool is freed and unmapped: drop what wraps
-    /// [`PoolInfo::base`], which is unmapped when this returns.
+    /// Every page of the pool is freed and unmapped. The pool's own mapping stays live through
+    /// this call unless a holding observer releases it with [`let_go_of_pool`].
     fn pool_released(&self, _pool: &PoolInfo) {}
     /// `[at, at + len)` of title memory now shows `[offset, offset + len)` of
     /// the pool (what it showed before is gone, see `unmapped`), before the
@@ -148,13 +145,6 @@ impl Pool {
         // wineserver request each that scans every range committed so far:
         // it is committed whole there. On macOS pages are committed when
         // first touched whichever way.
-        #[cfg(windows)]
-        let pool = (if on_wine() {
-            PagePool::new(size)
-        } else {
-            PagePool::new_lazy(size)
-        })?;
-        #[cfg(not(windows))]
         let pool = PagePool::new(size)?;
         static IDS: AtomicUsize = AtomicUsize::new(1);
         let info = PoolInfo {
@@ -189,17 +179,16 @@ impl Drop for Pool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.info.id);
-        let mut held = false;
-        if let Some(observer) = observer() {
-            observer.pool_released(&self.info);
-            held = observer.holds_released_pools();
-        }
-        // SAFETY: `pool` is not used after this.
+        // SAFETY: this drop takes the only owner and never accesses the field again.
         let pool = unsafe { std::mem::ManuallyDrop::take(&mut self.pool) };
-        if held {
-            HELD.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(self.info.id, pool);
+        if let Some(observer) = observer() {
+            if observer.holds_released_pools() {
+                // The consumer can acknowledge the release as soon as the callback publishes it.
+                HELD.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.info.id, pool);
+            }
+            observer.pool_released(&self.info);
         }
     }
 }
@@ -363,10 +352,10 @@ fn report_written(shown: &[usize]) {
     for &page in shown {
         #[cfg(test)]
         tests::REPORTED.with(|r| r.borrow_mut().push(page));
-        #[cfg(windows)]
-        drop(baremetal_gpu::kernel_will_write(page, PAGE));
-        #[cfg(not(windows))]
-        let _ = page; // the GPU reads title memory itself
+        #[cfg(target_os = "macos")]
+        baremetal_gpu::native::note_texture_write(page, PAGE);
+        #[cfg(not(target_os = "macos"))]
+        let _ = page;
     }
 }
 
@@ -461,18 +450,6 @@ impl Owner {
 
 /// Where title code called the host call this thread is in, as the bridge left it.
 pub(crate) fn title_return() -> usize {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        use baremetal_loader::native::teb;
-        // SAFETY: a word inside the calling thread's TEB block.
-        unsafe {
-            teb::current()
-                .add(teb::OFF_IN_HOST_RET)
-                .cast::<usize>()
-                .read_volatile()
-        }
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
     0
 }
 
@@ -530,7 +507,7 @@ thread_local! {
 }
 
 /// The pool of a page (tests compare pools, not addresses other tests may reuse).
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 pub(crate) fn pool_of(page: usize) -> usize {
     physical().pages[&page].pool.info.id
 }
@@ -709,7 +686,6 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i
 /// a pool of its own, as committed `XMemVirtualAlloc` memory is on the
 /// console: physical pages the GPU reaches, here through the pool table.
 /// macOS: the GPU backend resolves title addresses by pool only.
-#[cfg(not(windows))]
 pub(super) fn back_with_pool(base: usize, len: usize) -> bool {
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let Ok(mut pool) = Pool::new(len) else {
@@ -727,14 +703,12 @@ pub(super) fn back_with_pool(base: usize, len: usize) -> bool {
 }
 
 /// Gives back what [`back_with_pool`] mapped, before the range is released.
-#[cfg(not(windows))]
 pub(super) fn release_pool_backing(base: usize, len: usize) {
     unmap(&mut physical(), base, len);
 }
 
 /// Sub-ranges of `[base, end)` (both multiples of `PAGE`) where no physical-page
 /// view is mapped yet.
-#[cfg(not(windows))]
 pub(super) fn unbacked_ranges(base: usize, end: usize) -> Vec<(usize, usize)> {
     let physical = physical();
     let mut gaps = Vec::new();
@@ -810,7 +784,7 @@ pub(crate) fn decommit(base: usize, len: usize) -> bool {
 }
 
 /// The pool a physical-page view shows at `at`, if any (its id: a new pool never has an old one's).
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 pub(crate) fn pool_shown_at(at: usize) -> Option<usize> {
     let physical = physical();
     let (&base, (len, slice)) = physical.views.range(..=at).next_back()?;
@@ -1114,8 +1088,24 @@ fn map_fresh_scatter(addresses: &[*mut c_void], pages: &[usize]) -> Option<(usiz
     {
         return None;
     }
+    // A refused run (a page not the title's, or two reservations) batches its longest accepted
+    // prefix, as page by page would map it; a prefix under 2 goes page by page (#528).
+    // Every prefix of an accepted range is accepted, so a binary search finds it.
+    let mut run = run;
     if !may_map(&physical, base, run * PAGE) {
-        return Some((run, false));
+        let (mut accepted, mut refused) = (0, run);
+        while refused - accepted > 1 {
+            let mid = (accepted + refused) / 2;
+            if may_map(&physical, base, mid * PAGE) {
+                accepted = mid;
+            } else {
+                refused = mid;
+            }
+        }
+        if accepted < 2 {
+            return None;
+        }
+        run = accepted;
     }
     let first = first.clone();
     let slice_at = |k| Slice {
@@ -1213,15 +1203,10 @@ fn record(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
         let at = base + k * PAGE;
         match physical.shown.entry(slice.key(k)) {
             Entry::Vacant(entry) => {
-                #[cfg(windows)]
-                baremetal_gpu::title_memory_aliased(at, &[]);
                 entry.insert(Addresses::One(at));
             }
             Entry::Occupied(mut entry) => {
                 let shown = entry.get_mut();
-                // Pages shown elsewhere already: guarded here too if they are there.
-                #[cfg(windows)]
-                baremetal_gpu::title_memory_aliased(at, shown.as_slice());
                 shown.push(at);
             }
         }
@@ -1263,9 +1248,6 @@ fn host_map(base: usize, len: usize, slice: &Slice) -> std::io::Result<()> {
 }
 
 fn finish_map(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
-    // New contents, read-write: the GPU side's copies no longer guard it.
-    #[cfg(windows)]
-    baremetal_gpu::title_memory_remapped(base, len);
     if let Some(observer) = observer() {
         observer.mapped(base, len, &slice.pool.info, slice.index * PAGE);
     }
@@ -1275,21 +1257,6 @@ fn finish_map(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
 /// Commits the pool pages a view shows (once per page, whichever view).
 /// Only a Windows host that was asked for reserved pages needs it.
 fn commit(base: usize, len: usize) -> bool {
-    #[cfg(windows)]
-    {
-        if on_wine() {
-            return true; // sections are committed whole there
-        }
-        // SAFETY: `[base, base + len)` is a view of a reserved section.
-        match unsafe { mem::commit(base as *mut u8, len, Protect::READ_WRITE) } {
-            Ok(()) => true,
-            Err(error) => {
-                commit_refused(len, "physical pages", error);
-                false
-            }
-        }
-    }
-    #[cfg(not(windows))]
     {
         let _ = (base, len);
         true
@@ -1324,13 +1291,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         } else {
             None
         };
-        // A Windows view goes whole and what lies outside the range is
-        // mapped again; a Mach mapping is cut where the range is.
-        let (from, to) = if cfg!(windows) {
-            (at, at + size)
-        } else {
-            (at.max(base), (at + size).min(end))
-        };
+        // A Mach mapping is cut where the range is.
+        let (from, to) = (at.max(base), (at + size).min(end));
         for k in (from - at) / PAGE..(to - at) / PAGE {
             if let Entry::Occupied(mut entry) = physical.shown.entry(slice.key(k))
                 && entry.get_mut().remove(at + k * PAGE)
@@ -1341,8 +1303,6 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 }
             }
         }
-        #[cfg(windows)]
-        baremetal_gpu::title_memory_remapped(from, to - from);
         if let Some(observer) = observer() {
             observer.unmapped(from, to - from);
         }
@@ -1378,9 +1338,6 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
 /// What lies outside an unmapped range of a view, mapped again on Windows
 /// and merely recorded under its own address on macOS (it never went).
 fn remap(physical: &mut Physical, (at, len, slice): (usize, usize, Slice)) {
-    #[cfg(windows)]
-    map(physical, at, len, slice);
-    #[cfg(not(windows))]
     {
         // The cut kept the pages' own entries in `shown`; only the view is
         // new.
@@ -1403,13 +1360,15 @@ mod tests {
     /// A reservation of `n` 64 KiB pages, as titles make them for mapping (a region of ours, so
     /// physical pages may be mapped there).
     fn reserve(n: usize) -> *mut c_void {
+        reserve_at(std::ptr::null_mut(), n)
+    }
+
+    /// [`reserve`] at `base` (null if taken), or anywhere for a null `base`.
+    fn reserve_at(base: *mut c_void, n: usize) -> *mut c_void {
         use super::super::xmem::{PAGES_64K, XMemVirtualAlloc};
-        #[cfg(windows)]
-        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE};
-        #[cfg(not(windows))]
         use super::super::xmem_posix::{MEM_RESERVE, PAGE_READWRITE};
         XMemVirtualAlloc(
-            std::ptr::null_mut(),
+            base,
             n * PAGE,
             MEM_RESERVE | PAGES_64K,
             0,
@@ -1801,6 +1760,115 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
+    /// A batched scatter run refused over host memory keeps the pages before the refused one,
+    /// as the page-by-page path does (#528, was #499).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refused_scatter_run_keeps_the_successful_prefix() {
+        use super::super::xmem_posix::release_reservation;
+        let pages = allocate(2);
+        // Unmaps what is left of the host mapping: around the hole, never in it.
+        let unmap_host = |host: *mut c_void, hole: *mut c_void| {
+            // SAFETY: the parts of our own mapping before and after the hole.
+            unsafe {
+                if hole != host {
+                    assert_eq!(libc::munmap(host, hole as usize - host as usize), 0);
+                }
+                let end = host as usize + 4 * PAGE;
+                assert_eq!(libc::munmap(at(hole, 1), end - at(hole, 1) as usize), 0);
+            }
+        };
+        // A 64 KiB reservation of ours followed directly by a host mapping that is not the
+        // title's. The hole is reserved at once: another test may map there otherwise.
+        let (host, hole) = (0..8)
+            .find_map(|_| {
+                // SAFETY: a fresh anonymous mapping of our own.
+                let host = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        4 * PAGE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANON,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(host, libc::MAP_FAILED);
+                let hole = (host as usize).next_multiple_of(PAGE) as *mut c_void;
+                // SAFETY: inside the mapping above; the page after it stays mapped.
+                assert_eq!(unsafe { libc::munmap(hole, PAGE) }, 0);
+                if reserve_at(hole, 1) == hole {
+                    return Some((host, hole));
+                }
+                unmap_host(host, hole);
+                None
+            })
+            .expect("a reservation next to a host mapping");
+        // SAFETY: the host page after the hole is mapped read-write.
+        unsafe { at(hole, 1).cast::<u8>().write(0x5a) };
+
+        // Both pages are consecutive slices of one pool at consecutive addresses: one batch.
+        let addresses = [hole, at(hole, 1)];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, pages.as_ptr()),
+            0
+        );
+        assert!(mapped(hole), "the page before the refused one is mapped");
+        assert!(view_at(&physical(), hole as usize).is_some());
+        assert!(view_at(&physical(), at(hole, 1) as usize).is_none());
+        // SAFETY: the host mapping is untouched.
+        assert_eq!(unsafe { at(hole, 1).cast::<u8>().read() }, 0x5a);
+
+        assert_eq!(XMemMapPhysicalPages(hole, 1, std::ptr::null()), hole);
+        release_reservation(hole as usize);
+        unmap_host(host, hole);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A batched scatter run across two adjacent reservations maps both, one batch for each
+    /// (#528, was #499): one region must hold a run for it to be accepted whole.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scatter_runs_cross_adjacent_reservations() {
+        use super::super::xmem_posix::release_reservation;
+        let pages = allocate(4);
+        let (a, b) = (0..8)
+            .find_map(|_| {
+                let p = reserve(4);
+                release_reservation(p as usize);
+                let a = reserve_at(p, 2);
+                if a.is_null() {
+                    return None;
+                }
+                let b = reserve_at(at(p, 2), 2);
+                if b.is_null() {
+                    release_reservation(a as usize);
+                    return None;
+                }
+                Some((a, b))
+            })
+            .expect("two adjacent reservations");
+        let addresses = [0, 1, 2, 3].map(|k| at(a, k));
+        let before = MAPS.with(std::cell::Cell::get);
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 4, pages.as_ptr()),
+            1
+        );
+        assert!(addresses.iter().all(|&p| mapped(p)));
+        assert_eq!(MAPS.with(std::cell::Cell::get) - before, 2);
+        // SAFETY: both views are mapped read-write; each shows its own page.
+        unsafe {
+            at(a, 3).cast::<u8>().write(7);
+            assert_eq!(at(b, 1).cast::<u8>().read(), 7);
+        }
+
+        for p in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(p, 2, std::ptr::null()), p);
+            release_reservation(p as usize);
+        }
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
     #[test]
     fn runs_group_consecutive_pages_of_one_allocation() {
         let (a, b) = (allocate(3), allocate(1));
@@ -1978,6 +2046,8 @@ mod tests {
 
     thread_local! {
         static EVENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Acknowledge the next release immediately, as a GPU consumer with no outstanding work.
+        static ACK_ON_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether [`Log`] holds released pools on this thread.
         static HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -1996,6 +2066,9 @@ mod tests {
         }
         fn pool_released(&self, pool: &PoolInfo) {
             EVENTS.with(|e| e.borrow_mut().push(format!("released {}", pool.len)));
+            if ACK_ON_RELEASE.with(|ack| ack.replace(false)) {
+                let_go_of_pool(pool.id);
+            }
         }
         fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
             EVENTS.with(|e| {
@@ -2009,6 +2082,19 @@ mod tests {
         fn holds_released_pools(&self) -> bool {
             HOLD.with(std::cell::Cell::get)
         }
+    }
+
+    #[test]
+    fn an_immediate_release_acknowledgement_leaves_no_held_pool() {
+        log_observer();
+        let pool = Pool::new(PAGE).unwrap();
+        let id = pool.info.id;
+        HOLD.with(|hold| hold.set(true));
+        ACK_ON_RELEASE.with(|ack| ack.set(true));
+        drop(pool);
+        HOLD.with(|hold| hold.set(false));
+        assert!(!ACK_ON_RELEASE.with(std::cell::Cell::get), "observer saw the release");
+        assert!(!HELD.lock().unwrap().contains_key(&id), "acknowledged pool still held");
     }
 
     /// An observer that holds released pools keeps a pool's own mapping, and its bytes, after the
@@ -2071,19 +2157,7 @@ mod tests {
             format!("created {}", 7 * PAGE),
             format!("mapped {x:#x} {:#x} {id} 0x0", 7 * PAGE),
         ];
-        if cfg!(windows) {
-            // A view goes whole, and the parts outside the range come back.
-            want.push(format!("unmapped {x:#x} {:#x}", 7 * PAGE));
-            want.push(format!("mapped {x:#x} {PAGE:#x} {id} 0x0"));
-            want.push(format!(
-                "mapped {:#x} {:#x} {id} {:#x}",
-                at(a, 2) as usize,
-                5 * PAGE,
-                2 * PAGE
-            ));
-        } else {
-            want.push(format!("unmapped {:#x} {PAGE:#x}", at(a, 1) as usize));
-        }
+        want.push(format!("unmapped {:#x} {PAGE:#x}", at(a, 1) as usize));
         assert_eq!(events, want);
         assert_eq!(XMemMapPhysicalPages(a, 7, std::ptr::null()), a);
         EVENTS.with(|e| e.borrow_mut().clear());
@@ -2096,7 +2170,6 @@ mod tests {
     }
 
     /// The conflicts of `case` this thread logged: the pools of both sides.
-    #[cfg(not(windows))]
     fn trips(case: &str) -> Vec<(usize, usize)> {
         TRIPS.with(|t| {
             t.borrow()
@@ -2108,7 +2181,6 @@ mod tests {
     }
 
     // Windows maps only over a placeholder: a view over another fails there before any bookkeeping.
-    #[cfg(not(windows))]
     #[test]
     fn owners_name_a_view_mapped_over_another() {
         let p = reserve(2) as usize;

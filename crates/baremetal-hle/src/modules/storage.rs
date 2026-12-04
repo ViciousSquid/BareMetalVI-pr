@@ -52,11 +52,9 @@ fn folder() -> Option<String> {
     if storage.as_os_str().is_empty() {
         return None;
     }
-    #[cfg(windows)]
-    return super::files::mount(&storage).map(|letter| format!("{letter}:\\"));
     #[cfg(target_os = "macos")]
     return crate::host_posix::files::mount(&storage).map(|letter| format!("{letter}:\\"));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     None
 }
 
@@ -105,25 +103,6 @@ fn used_bytes(dir: &Path) -> u64 {
 
 /// What the host disk under `dir` has free (unlimited if unknown).
 pub(crate) fn disk_free(dir: &Path) -> u64 {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-        let mut free = 0;
-        let null = std::ptr::null_mut();
-        // SAFETY: a NUL-terminated path and a valid output.
-        let ok = unsafe {
-            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-                wide.as_ptr(),
-                &mut free,
-                null,
-                null,
-            )
-        };
-        if ok != 0 {
-            return free;
-        }
-    }
     let _ = dir;
     u64::MAX
 }
@@ -173,72 +152,3 @@ static VTABLE: Methods<8> = Methods([
     prompt_for_space as *const (), // 0x30
     prompt_result as *const (),    // 0x38
 ]);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::xgameruntime::method;
-
-    #[test]
-    // Reaching the folder goes through the Windows file layer.
-    #[cfg(windows)]
-    fn serves_a_drive_over_the_title_folder_and_its_quota() {
-        type Size = extern "system" fn(This, *mut usize) -> HRESULT;
-        type Get = extern "system" fn(This, usize, *mut u8, *mut usize) -> HRESULT;
-        type Space = extern "system" fn(This, *mut SpaceInfo) -> HRESULT;
-        type Prompt = extern "system" fn(This, u64, *mut AsyncBlock) -> HRESULT;
-        type Result = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
-        let this: This = &OBJECT;
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("save.dat"), [0u8; 100]).unwrap();
-        runtime::set_title(runtime::Title {
-            id: 1,
-            storage: dir.path().to_owned(),
-            storage_bytes: 1000,
-            ..Default::default()
-        });
-
-        // The path is a drive root, never the host folder.
-        let mut size = 0;
-        assert_eq!(method::<Size>(&OBJECT, 0x18)(this, &mut size), S_OK);
-        assert_eq!(size, 4, "X:\\ and its NUL");
-        let (mut buffer, mut used) = ([0u8; 4], 0);
-        let get = method::<Get>(&OBJECT, 0x20);
-        assert_eq!(get(this, 4, buffer.as_mut_ptr(), &mut used), S_OK);
-        assert_eq!(get(this, 3, buffer.as_mut_ptr(), &mut used), E_FAIL);
-        let drive = std::str::from_utf8(&buffer[..3]).unwrap();
-        assert!(drive.ends_with(":\\"), "{drive}");
-        // Title file calls on it reach the folder.
-        let path = format!("{drive}save.dat\0");
-        let mut attributes = [0u8; 36];
-        let get_attributes = super::super::files::GetFileAttributesExW;
-        let wide: Vec<u16> = path.encode_utf16().collect();
-        assert_ne!(
-            get_attributes(wide.as_ptr(), 0, attributes.as_mut_ptr().cast()),
-            0
-        );
-
-        let mut info = SpaceInfo {
-            available_free: 0,
-            total_free: 0,
-            used: 0,
-            total: 0,
-        };
-        assert_eq!(method::<Space>(&OBJECT, 0x28)(this, &mut info), S_OK);
-        assert_eq!((info.used, info.total_free, info.total), (100, 900, 1000));
-
-        let prompt = method::<Prompt>(&OBJECT, 0x30);
-        let result = method::<Result>(&OBJECT, 0x38);
-        for (bytes, expect) in [(900, S_OK), (901, E_ABORT)] {
-            let mut block = AsyncBlock {
-                queue: std::ptr::null(),
-                context: std::ptr::null_mut(),
-                callback: None,
-                internal: [0; 4],
-            };
-            assert_eq!(prompt(this, bytes, &mut block), S_OK);
-            assert_eq!(xasync::XAsyncGetStatus(&mut block, true), expect);
-            assert_eq!(result(this, &mut block), expect, "{bytes} bytes");
-        }
-    }
-}

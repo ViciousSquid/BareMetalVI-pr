@@ -67,22 +67,6 @@ impl Context {
         self.mx_csr = value;
         self.flt[1][8..12].copy_from_slice(&value.to_le_bytes());
     }
-
-    /// Fills the integer, control and segment registers from Darwin's
-    /// `x86_thread_state64`: rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8 to
-    /// r15, rip, rflags, cs, fs, gs.
-    pub fn set_from_thread_state(&mut self, t: &[u64; 21]) {
-        self.gpr[..8].copy_from_slice(&[t[0], t[2], t[3], t[1], t[7], t[6], t[5], t[4]]);
-        self.gpr[8..].copy_from_slice(&t[8..16]);
-        self.rip = t[16];
-        self.eflags = t[17] as u32;
-        self.seg_cs = t[18] as u16;
-        self.seg_fs = t[19] as u16;
-        self.seg_gs = t[20] as u16;
-        self.seg_ds = 0x2B;
-        self.seg_es = 0x2B;
-        self.seg_ss = 0x2B;
-    }
 }
 
 const _: () = {

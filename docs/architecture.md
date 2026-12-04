@@ -9,7 +9,7 @@
                                                     ▼
                                          cache_dir: converted data
                                                     │
- game executable ─► baremetal-loader ────► title code (native x86-64)
+ game executable ─► baremetal-loader ────► title code (lifted to arm64)
                     prepare, map, bind      │ imports
                                             ▼
                                          baremetal-hle ── host Windows (shared APIs)

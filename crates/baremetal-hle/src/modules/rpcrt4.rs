@@ -48,23 +48,6 @@ fn create(uuid: *mut Guid, _sequential: bool) -> i32 {
 
 /// 16 bytes from the host's CSPRNG.
 fn random(bytes: &mut [u8; 16]) -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Security::Cryptography::{
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-        };
-        // SAFETY: our own buffer, the system's preferred generator.
-        let status = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                bytes.as_mut_ptr(),
-                bytes.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        status >= 0
-    }
-    #[cfg(not(windows))]
     {
         // A counter mixed with the time: enough for identifiers in tests.
         use std::sync::atomic::{AtomicU64, Ordering};

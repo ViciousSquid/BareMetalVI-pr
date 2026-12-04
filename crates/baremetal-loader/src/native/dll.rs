@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use baremetal_pe::{ExportInfo, ImageInfo, ImportSymbol};
 
 use super::image::NativeImage;
+use super::load_time;
 use crate::{ImportResolver, Provenance, Resolution};
 
 /// A DLL of the title, mapped.
@@ -121,7 +122,9 @@ fn map_dll(
     let Some(path) = find_file(dir, &name) else {
         return Ok(());
     };
-    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = load_time::TOTALS
+        .timed(load_time::READ, || std::fs::read(&path))
+        .with_context(|| format!("reading {}", path.display()))?;
     let image = NativeImage::map(&bytes, None).with_context(|| format!("mapping {name}"))?;
     drop(bytes);
     // Its own imports first, so it is initialised after them.

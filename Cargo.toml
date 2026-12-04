@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
-# Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+# Fixtures are standalone crates built on demand by integration tests; apps/macos-launcher is
+# the SwiftUI tester launcher, a Swift package.
+exclude = ["tests/fixtures", "apps/macos-launcher"]
 
 [workspace.package]
 version = "0.1.0"
@@ -39,7 +40,6 @@ toml = "1.2.2"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
-windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
 miniz_oxide = "0.9.1"

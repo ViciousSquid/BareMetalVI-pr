@@ -8,7 +8,8 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 <p align="center">
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
-<img alt="Overall progress about 66 percent" src="https://img.shields.io/badge/progress-~66%25-orange">
+<img alt="Overall progress about 65 percent" src="https://img.shields.io/badge/progress-~65%25-orange">
+<a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
 </p>
 
 > [!IMPORTANT]
@@ -16,72 +17,97 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 
 ## Where we are
 
-**Status on 30 November 2026: the opening scene of the story is on screen on Metal. Outdoors looks close to right; indoors is still faulty. It is not playable yet: about 4 frames per second in the world (29 November, windowed, structure builder off), with picture faults and some crashes.**
+The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs far below playable speed, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory.
 
-The title boots, plays its opening movie, shows its start screen and every setup screen at full speed with sound and controller input, loads the story and runs into the first scene with dialogue playing. The first interior's walls are drawn. Outdoors (sun, sky, water, foliage) looks close to right.
+Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-**Indoor lighting.** The title's ray-traced bounced light needs its ray-tracing structure builder (`BAREMETAL_BVH_BUILDER=1`, off by default). #252 gives the probe tracer the structure's address, #255 fills the local-light grid and #213 translates many of the shaders that were refused (switch `BAREMETAL_STALE_JOINS=1`, a marked guess); all three are on `main`. The builder fix (#244) is still a draft: it stops the world-load crash, but the builder still overwrites geometry, and a scene can render almost white with it on (#329). Without the builder rooms are near black; the draft stand-in light (#246) makes them visible for testing. The lead for #252 and #244 came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him. Current graphics work is tracked in #250.
-
-### New since 29 November
-
-- **White world after loading a save** fixed for the default setup (#313). With the builder on it can still happen (#329). Where it happens, the exposure histogram stays empty, so the exposure pins at its clamp and the tone map saturates.
-- **Characters and materials:** textures read through bindless indices are now kept and re-mirrored (#268, closes the grey and black surfaces issue #230).
-- **Shaders:** many more refusals resolved (#213, #279, #299, #315, #322, #336, #338, #342, #344, #377 and others): 1,002 refused on 29 November, 328 on 30 November. The slowest compute program measured, about 14% of world GPU time, fell from 10.9 ms a dispatch to under about 0.4 ms (#336).
-- **Speed and memory:** GPU and Metal improvements ported from froziiik's fork, cutting host texture copies by about 0.5 to 0.7 GB (#306).
-- **Tools:** an on-screen stats HUD (#311) and startup cache counts in the run summary (#290).
+Credit: the lead for the probe tracer and the structure builder came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him.
 
 ### Progress
 
-The percentages are our own estimates, not measurements. We update them when something lands.
+The percentages are our own estimates, not measurements. We update them when something lands. Last update: 3 December 2026.
 
 | Area | Progress | | What is left |
 | --- | --- | --- | --- |
 | Boot, movies, menus, setup screens | `██████████` | 100% | Nothing known |
 | System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
-| Input (keyboard and controllers) | `█████████░` | 90% | Taps get lost at very low frame rates |
-| Audio | `████████░░` | 80% | Reverb and convolution effects are silent |
-| Shader translation | `██████████` | 99% | In a full sweep on 30 November (after #377) 40,316 of 40,644 shader containers translated and 328 were refused; 84 of those are used in world runs, all "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
-| Loading into the story | `███████░░░` | 70% | The world takes about 4 minutes to appear; after a translator change, about 70 s of shader preparation (with a progress bar) before the title starts |
-| Picture correctness in the world | `██████░░░░` | 65% | Smears and flat polygons (#14), white patches and speckle, missing hair (#308), some draws dropped (#13) |
-| Lighting | `███████░░░` | 70% | Bounced light indoors needs the builder (draft #244), which still corrupts geometry; blocky light squares and warm spots remain |
-| Stability in the world | `██████░░░░` | 55% | Crashes 7 to 24 minutes into the world (#366) and during the world load (#227); GPU time-outs |
-| Frame rate in the world | `█░░░░░░░░░` | 10% | About 4 fps against a 30 fps target; costs under the title lock are being measured and cut (#341, #345, #357) |
-| Running without Rosetta (arm64 recompile) | `█████░░░░░` | 50% | Runs natively from statically recompiled code and performs on par with the Rosetta build, but crashes more often; open crashes and memory limits are recorded in #196 |
-| **Overall, toward a playable first hour** | `███████░░░` | **~66%** | |
+| Input (keyboard, mouse and controllers) | `████████░░` | 85% | Controller prompts remain (#611); keyboard taps can get lost at very low frame rates |
+| Audio | `████████░░` | 80% | Reverb and convolution effects are silent (#26) |
+| Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
+| Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
+| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
+| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
+| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
+| Frame rate in the world | `███░░░░░░░` | 30% | About 8.5 fps in the heaviest stretch of the world on an M5 Pro with the experimental CPU cuts in #98, up from about 7.5 fps. The CPU is still the limit: one host thread holds the title lock for about 110 ms of a 117 ms frame (#23). See [Speed](#speed-where-the-frame-goes) below |
+| Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed (#196). Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs (#681). Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down (#196) |
+| **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
+
+### Speed: where the frame goes
+
+Measured on an M5 Pro (48 GB, 20 GPU cores), native arm64, Series X, in the heaviest stretch of the opening world. These are our own queued runs on one Mac, not `bench.sh` numbers yet.
+
+| | Frame time | fps |
+| --- | --- | --- |
+| Before the latest CPU cuts | about 134 ms | about 7.5 |
+| With the experimental CPU cuts in #98 | about 117 ms | about 8.5 |
+| The GPU's own work per frame (the floor today) | 56 to 59 ms | about 17 |
+
+The GPU finishes its share of a frame in under 60 ms, so the GPU is not what holds the frame rate down. The CPU is: one host thread holds the title lock for about 110 ms of each 117 ms frame. Where that time goes:
+
+| Part of the frame | Time | What we are doing about it |
+| --- | --- | --- |
+| Copying descriptors into Metal (remirror) | about 32 ms | Translate them on the GPU, reading title memory directly, since Apple Silicon shares memory between CPU and GPU like the console does (#46) |
+| Texture sync | about 27 ms | Cut the held-texture and list scans (#14, #83, #71) |
+| Encoding commands | about 12 ms | Metal 4 command paths (#37, #80, #84, #85, #87, #90, #93) |
+| Other submission prep (arguments, typed buffers) | about 10 ms | Per-table caches in #98 |
+
+**Expected peak.** If all the CPU work came off the critical path, the frame would be bound by the GPU's 56 to 59 ms: about **17 fps** at Series X settings, before any GPU work is cut. Moving descriptor translation to the GPU (#46) is the largest single step toward that: about a quarter of the frame, aiming at roughly 11 to 12 fps on its own. These are estimates from the measured breakdown, not measurements.
+
+**What landed or is in review this week:**
+
+- **CPU fast paths (#98, experimental switches, off by default):** a resource registry and a read-mostly view registry, a NEON scan of held textures, reused table pools, a faster deferred drain, and cached raw views. Together they took about 17 ms off the heavy frame.
+- **Cold compute pipeline compiles off the lock (#97, `BAREMETAL_COMPUTE_COMPILE_OFFLOCK=1`):** a first-time compute pipeline compile used to freeze the title for up to 2.9 s. It now waits with the locks released: the longest lock hold dropped to 23 ms, and frames over one second went from 9 to 4 in a drive.
+- **Tried and dropped, with the numbers on their issues:** a range cache for buffer views (#47, no gain outdoors), reusing clean table blocks (#86, no hits), and a fast twin-copy path (slower by about 17 ms).
+- **In review from contributors:** Metal 4 compute and render paths (#80, #84, #85, #87, #90, #93), thinner view locks (#76, #82), faster hashing (#74, #79), a per-thread pipeline lookup copy (#81), pooled fences (#69), and texture sync by changed subresource (#71, #83).
+
+Trying 1440p upscaled to 4K on Series S settings ran at about 7.5 fps with the same GPU time, which confirms that the CPU, not the resolution, sets the frame rate today.
 
 ### What works
 
-- The title's x86-64 code runs in our own process under Rosetta. There is no Windows layer underneath.
+- The title's x86-64 code is lifted ahead of time to arm64 and runs in our own process. There is no Windows layer and no Rosetta underneath.
 - About 1,000 Windows and console system calls are reimplemented in Rust for macOS.
 - The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
-- The first story scene: outdoors lit by the sun, walls and furniture drawn; bounced light indoors only with the draft builder fix.
+- The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
+- The lifted arm64 build is the only way to run on a Mac (Rosetta support was removed, #196). It runs the prologue and the world and was clearly faster than the old Rosetta host in our A/B runs (#681).
 
 ### What is broken
 
-The full list is the [issue tracker](../../issues), ranked P0 to P2. The top of it:
+The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned in [docs/ROADMAP.md](docs/ROADMAP.md). The top of it:
 
-1. **Smears and huge flat polygons** while walking through the prison (#14).
-2. **Frame rate.** About 4 fps in the world.
-3. **Indoor light.** Near black without the structure builder, corrupted geometry or white scenes with it (#54, #329). White patches and speckle on walls.
-4. **Crashes, freezes and GPU time-outs** in the world (#366, #227, #7, #9).
-5. **Dropped work.** About 1.4% of world draws have no pipeline (#13); refused compute shaders cost, among other things, character hair (#308).
-6. **Slow loading.** About 4 minutes to the first world frame (#19).
+1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles (#533, #534, #535); character hair and missing bodies (#308); objects textured in one run and black in the next (#230).
+2. **Frame rate** in the world (#23).
+3. **Indoor light:** direct light is partly dropped because its shaders are still refused (#11); bounced light needs the ray-tracing structure builder, which crashes during loading when on (#54, #227).
+4. **Crashes, freezes and GPU time-outs** in the world (#366, #227, #9, #529, #530).
+5. **Dropped work:** some world draws have no pipeline (#13).
+6. **Slow loading:** minutes to the first world frame (#19).
+7. **16 GB Macs** run out of GPU memory in the world (#8).
+8. **Input prompts:** the on-screen controls still show controller buttons (#611).
 
 ## How it is built
 
 | Layer | What we do | Code |
 | --- | --- | --- |
-| Title code (x86-64) | Loaded and run in our own process under Rosetta | `crates/baremetal-loader` |
+| Title code (x86-64) | Lifted ahead of time to arm64, then loaded and run in our own process | `crates/baremetal-recomp`, `crates/baremetal-rt`, `crates/baremetal-loader` |
 | System calls | Reimplemented in Rust for macOS | `crates/baremetal-hle` |
 | Graphics commands (D3D12-style) | Decoded and executed on Metal | `crates/baremetal-gpu`, `crates/baremetal-metal` |
 | Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
 | App, window, input | The `baremetal` binary | `apps/baremetal` |
 
-The project is BareMetalVI; in the code, the crates and binary are `baremetal*` and the switches `BAREMETAL_*`. Older `VICTORY_*` switch names still work.
+The project is BareMetalVI; in the code, the crates and binary are `baremetal*` and the switches `BAREMETAL_*`.
 
-Deep notes live in [`docs/native-host.md`](docs/native-host.md) and [`docs/native-host-2.md`](docs/native-host-2.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
+The [native host index](docs/native-host.md) links to the frozen notes by topic. Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
 
 ## Get it running
 
@@ -92,13 +118,18 @@ You need:
 - Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer;
 - your own copy of the title's console files.
 
+On Macs with less than 24 GB of unified memory, the launcher and runtime use Series S. Macs with 24 GB or more can use either profile.
+Automatic selects Series X on Macs with at least 32 GB of unified memory and at least 14 Apple GPU cores (Pro, Max or Ultra class).
+Automatic selects Series S on other Macs, including base chips and Macs whose GPU core count cannot be read.
+Testers can set `BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1` to allow an explicit Series X request below 24 GB. See [#8](https://github.com/BareMetalVI/BareMetalVI/issues/8).
+
 **1. Build.**
 
 ```bash
 tools/macos/native-setup.sh
 ```
 
-The script checks Rosetta, the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `baremetal` binary.
+The script checks the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `baremetal` binary (native arm64).
 
 **2. Run.** Point it at the folder that holds the title's main executable.
 
@@ -108,13 +139,21 @@ tools/macos/run-native.sh /path/to/your/title/folder
 
 A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
 
-**3. Run into the lit world.** These are the switches today's best picture was taken with:
+The lifted arm64 build is the only way to run the title on a Mac. On the first run, `run-native.sh` lifts the title: `tools/macos/lift-all.sh` translates its x86-64 code to arm64 ahead of time. This takes about 40 minutes, once per game build. Later runs reuse the lift. The launcher's **Build** lifts into the same folder. The lift holds code made from the game, so it stays outside the repository (under `~/Library/Application Support/BareMetalVI Launcher/lift/`) and is never shared.
+
+**3. Run into the lit world.** The speed and water fixes are on by default: a plain build gets them with no switches. Each one can be turned off with `=0` (for example `BAREMETAL_SUBMIT_THREAD=0`) to check whether it causes a problem; the list is the `approved_switches_are_on_by_default_and_zero_turns_them_off` test in `crates/baremetal-core/src/switches/mod.rs`. The reference command, which gives about 14 fps headless on an M5 Pro (48 GB, 20 GPU cores):
 
 ```bash
-BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool BAREMETAL_PIPELINE_TIMEOUT_S=15 tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
+BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=0 BAREMETAL_OUTPUT=1920x1080 BAREMETAL_RENDER_SCALE=0.6667 BAREMETAL_UPSCALER=6 tools/macos/run-native.sh --console series-x --seconds 480 /path/to/your/title/folder
 ```
 
-Expect a black or slow window for the first minutes while shaders compile. The world appears after about 4 minutes.
+To get the same frame rate as the reference Mac:
+
+- **Lift with the same display settings you run with.** The lift bakes in `BAREMETAL_OUTPUT`, `BAREMETAL_RENDER_SCALE` and `BAREMETAL_UPSCALER`; a lift made with other values runs slower or looks wrong. `run-native.sh` keeps one lift per game build and set of those values, shared by every checkout and worktree, so the command above lifts for its own values the first time. A folder given with `--lifted` or `BAREMETAL_LIFT_DIR` that was made with other values gets a warning; `--relift` lifts it again for the run's values.
+- **Series X** needs 32 GB and a Pro, Max or Ultra GPU (see above). On Series S, or on a smaller GPU, expect a lower frame rate.
+- **Build in release** (`native-setup.sh` does) and keep the toolchain pinned in `rust-toolchain.toml`.
+- **Let the shader cache fill.** Expect a black or slow window for the first minutes of the first run while shaders compile; later runs reuse the cache and reach full speed sooner.
+- Close other GPU-heavy apps; headless runs are a little faster than windowed ones.
 
 **4. Read the run.**
 
@@ -123,6 +162,23 @@ tools/macos/run-summary.sh
 ```
 
 It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
+
+### The launcher app
+
+**Easiest: download it.** Get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not notarized, so the first time right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/BareMetalVI Launcher.app"`). Apple Silicon and macOS 14 or newer.
+
+**Or build it** from the repository root. This needs full Xcode, not only the Command Line Tools (SwiftUI's macros ship with Xcode; with the Command Line Tools alone the build stops with `plugin for module 'SwiftUIMacros' not found`). The script uses Xcode automatically when it is installed:
+
+```bash
+apps/macos-launcher/build-app.sh
+open "apps/macos-launcher/build/BareMetalVI Launcher.app"
+```
+
+The launcher builds and runs the runtime from a checkout of this repository: in **Settings → Builds** point it at your clone (or let it make one).
+
+On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
+
+Select an existing build or use **Settings → Builds** to build one. **Play** uses the selected build's defaults. **Best picture** applies the workarounds from step 3 at full render scale. **Max FPS** sets 720p at full render scale. See the [launcher guide](apps/macos-launcher/README.md) for the other presets and tester reports.
 
 ### Controls
 
@@ -139,39 +195,15 @@ It summarises the newest log: frame rate over time, refused shaders, dropped wor
 
 A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
 
+Click inside the focused game window to capture the mouse. Press Escape or switch apps to release it.
+Mouse motion drives the stand-in pad's right stick. Left and right click drive the left and right triggers. Scroll up or down for the left or right shoulder.
+A physical controller takes priority when you use it. Set `BAREMETAL_MOUSE_LOOK=0` to turn off mouse look or change `BAREMETAL_MOUSE_LOOK_SENSITIVITY` to tune it.
+
+For testing the separate mouse device (#611), set `BAREMETAL_MOUSE=1`. In this mode, F12 toggles capture. Use `BAREMETAL_MOUSE=only` to disable the stand-in pad.
+
 ## How we work
 
-- **Tasks are issues.** Every task is one issue in this repository, labelled by area and by priority (P0, P1, P2).
-- **One owner per task.** The assignee owns the issue. You are either handed one, or you assign an open, unassigned issue to yourself.
-- **The board.** [BareMetalVI board](https://github.com/orgs/BareMetalVI/projects/1) shows every task by status, priority and owner.
-- **Branch from `main`, pull request against `main`.** Open a draft pull request that says `Refs #<issue>` at your first commit, so others can see the work.
-- **Labels show state.** `in progress` means someone owns it. `needs owner` means it waits on a review or an answer from the maintainer.
-- **Stale tasks are freed.** A task with nothing from its owner for two days gets a nudge. After four days it goes back to the pool.
-
-CI ([CONTRIBUTING.md](CONTRIBUTING.md#ci)) runs the policy check, the Windows clippy gate and the tests that need no GPU on every pull request. It does not run the GPU and converter tests, so before you mark a pull request ready, run:
-
-```bash
-cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
-```
-
-```bash
-cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnullvm -- -D warnings
-```
-
-```bash
-cargo xtask policy
-```
-
-A change to the shader translator also needs a corpus sweep with no regression. [`AGENTS.md`](AGENTS.md) explains how, and holds the working rules for people and coding agents alike.
-
-## Rules
-
-- **Nothing from the title goes in the repository:** no executables, data, shaders, disassembly, dumps, screenshots or audio. `cargo xtask policy` enforces this.
-- **Nothing from the title goes to any outside service or model.**
-- **Do not vendor** Apple's Metal Shader Converter.
-- **Guesses about undocumented console behaviour** are marked in the code and explained in the docs.
-- **New diagnostics are off by default,** behind a `BAREMETAL_*` switch, and documented.
-- **Keep the Mac safe.** One run at a time. Never force-kill a run, and never attach a debugger or sampler to it: a stopped run can strand GPU memory until a reboot.
+Tasks are issues; branch from `main` and open a pull request against `main`. The rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
 
 ## Licence and credits
 

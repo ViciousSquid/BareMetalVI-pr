@@ -21,6 +21,8 @@ pub extern "system" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8
     }
     // SAFETY: the title's buffers; they do not overlap by contract.
     unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::native::note_texture_copy(dst as usize, n);
     dst
 }
 
@@ -30,6 +32,8 @@ pub extern "system" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u
     }
     // SAFETY: the title's buffers.
     unsafe { std::ptr::copy(src, dst, n) };
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::native::note_texture_copy(dst as usize, n);
     dst
 }
 
@@ -39,6 +43,8 @@ pub extern "system" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     }
     // SAFETY: the title's buffer.
     unsafe { dst.write_bytes(c as u8, n) };
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::native::note_texture_copy(dst as usize, n);
     dst
 }
 
@@ -101,11 +107,15 @@ pub extern "system" fn memcpy_s(dst: *mut u8, dst_size: usize, src: *const u8, n
     if src.is_null() {
         // SAFETY: the title's buffer.
         unsafe { dst.write_bytes(0, dst_size) };
+        #[cfg(target_os = "macos")]
+        baremetal_gpu::native::note_texture_copy(dst as usize, dst_size);
         return bad_param(EINVAL);
     }
     if dst_size < n {
         // SAFETY: the title's buffer.
         unsafe { dst.write_bytes(0, dst_size) };
+        #[cfg(target_os = "macos")]
+        baremetal_gpu::native::note_texture_copy(dst as usize, dst_size);
         return bad_param(ERANGE);
     }
     memmove(dst, src, n);
@@ -544,7 +554,7 @@ pub extern "system" fn _strdup(s: *const u8) -> *mut u8 {
     // SAFETY: a NUL-terminated string; the copy is `malloc`'d for `free`.
     unsafe {
         let n = g_len(s) + 1;
-        let p = libc::malloc(n).cast::<u8>();
+        let p = super::heap::malloc(n).cast::<u8>();
         if !p.is_null() {
             std::ptr::copy_nonoverlapping(s, p, n);
         }
@@ -840,7 +850,7 @@ pub extern "system" fn _wcsdup(s: *const u16) -> *mut u16 {
     // SAFETY: a NUL-terminated string; the copy is `malloc`'d for `free`.
     unsafe {
         let n = g_len(s) + 1;
-        let p = libc::malloc(n * 2).cast::<u16>();
+        let p = super::heap::malloc(n * 2).cast::<u16>();
         if !p.is_null() {
             std::ptr::copy_nonoverlapping(s, p, n);
         }

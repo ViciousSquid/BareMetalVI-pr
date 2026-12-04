@@ -210,7 +210,7 @@ unsigned min, root address and descriptor form.
 
 ## Results
 
-Run on an Apple GPU through Metal, x86_64 under Rosetta, release:
+Measured on an Apple GPU through Metal, release, with the x86_64 build under Rosetta (removed since, #196):
 
 - `cargo test -p baremetal-gpu --lib`: 504 passed, 0 failed, 8 ignored.
 - `predicated_multi_wave`: 4 of 4. `synchronized_multi_wave`: 8 of 8.
@@ -257,7 +257,7 @@ Nothing in this round changes them. From the round 3 analysis:
 
 ## Reproduce
 
-Pinned Rust 1.98.1, offline, `--release --target x86_64-apple-darwin`:
+Pinned Rust 1.98.1, offline, `--release`, native arm64:
 
 ```bash
 cargo build -p baremetal
@@ -269,10 +269,10 @@ cargo test -p baremetal-gpu --lib
 cargo clippy --all-targets --locked --target x86_64-pc-windows-gnullvm -p baremetal-shader -- -D warnings
 git diff --check
 
-BAREMETAL_CACHE_DIR=target/scan-cache target/x86_64-apple-darwin/release/baremetal \
+BAREMETAL_CACHE_DIR=target/scan-cache target/release/baremetal \
   translate --list --jobs 6 ~/.cache/baremetal/cache/native-shaders/containers
 
-BAREMETAL_TRACE_CONSOLE_FLOW=1 target/x86_64-apple-darwin/release/examples/sweep \
+BAREMETAL_TRACE_CONSOLE_FLOW=1 target/release/examples/sweep \
   ~/.cache/baremetal/cache/native-shaders/containers -j 1 --list <the 19 round 3 filenames>
 ```
 

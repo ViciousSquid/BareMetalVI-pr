@@ -10,9 +10,11 @@
 //! - Every `TITLE` acquisition drains `RETIRED`, and `with_list` / `submit` materialize pending
 //!   list-local binds and commands under `TITLE` before `segments` snapshots the list.
 
-use std::collections::HashMap;
+use baremetal_core::fast_hash::HashMap;
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use baremetal_backend::resources::{DrawCall, DrawState, Format, GraphicsBackend, Topology};
@@ -34,6 +36,49 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| {
         std::env::var("BAREMETAL_LIST_LOCAL").as_deref() != Ok("0")
             && std::env::var("BAREMETAL_LIST_BINDS_LOCAL").as_deref() != Ok("0")
+    })
+}
+
+/// Whether list-local recording may take `work` (`glue::FAST_*`). With
+/// `BAREMETAL_TRACE_FRAME_TIME`, logs the switches that send recording through the locked path
+/// each time that set changes, so a measured run says which path it measured (#16).
+fn fast_allowed(work: u8) -> bool {
+    static LAST: AtomicU16 = AtomicU16::new(0);
+    if baremetal_metal::frame_time::enabled() {
+        let mut on = 0u16;
+        let mut blocked = false;
+        for (i, c) in glue::FAST_RECORDING_OFF.iter().enumerate() {
+            if (c.2)() {
+                on |= 1 << i;
+                blocked |= c.1 & work != 0;
+            }
+        }
+        if let Some(switches) = locked_switches_change(&LAST, on) {
+            tracing::info!(
+                ?switches,
+                "list-local recording: switches taking the locked path"
+            );
+        }
+        return !blocked;
+    }
+    glue::fast_recording_allowed(work)
+}
+
+const _: () = assert!(glue::FAST_RECORDING_OFF.len() <= 16, "one bit per switch");
+
+/// The names of the switches in `on` (bits of `glue::FAST_RECORDING_OFF`) if they are not those
+/// last seen in `last`.
+fn locked_switches_change(last: &AtomicU16, on: u16) -> Option<Vec<&'static str>> {
+    if last.load(Ordering::Relaxed) == on {
+        return None;
+    }
+    (last.swap(on, Ordering::Relaxed) != on).then(|| {
+        let names = glue::FAST_RECORDING_OFF.iter().map(|c| c.0);
+        names
+            .enumerate()
+            .filter(|c| on & 1 << c.0 != 0)
+            .map(|c| c.1)
+            .collect()
     })
 }
 
@@ -144,6 +189,8 @@ struct PublishedHeap {
 }
 
 static PUBLISHED_HEAPS: RwLock<Vec<PublishedHeap>> = RwLock::new(Vec::new());
+/// Bumped under `PUBLISHED_HEAPS.write()` on every mutation so per-list caches validate in one load (#9).
+static PUBLISHED_HEAPS_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn publish_heap(
     t: &MetalTitle,
@@ -162,6 +209,7 @@ pub(super) fn publish_heap(
         sampler,
         heap: TitleOwned::new(t, heap.clone(), retire_heap),
     });
+    PUBLISHED_HEAPS_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub(super) fn ensure_published_heap(t: &MetalTitle, heap: &Rc<NativeHeap<Metal>>) {
@@ -178,21 +226,9 @@ pub(super) fn ensure_published_heap(t: &MetalTitle, heap: &Rc<NativeHeap<Metal>>
 }
 
 pub(super) fn forget_heap(start: u64) {
-    PUBLISHED_HEAPS.write().unwrap_or_else(|e| e.into_inner()).retain(|h| h.start != start);
-}
-
-type PublishedHeapLookup = (Arc<TitleOwned<NativeHeap<Metal>>>, usize, bool);
-
-fn find_published_heap(handle: u64) -> Option<PublishedHeapLookup> {
-    let heaps = PUBLISHED_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    heaps.iter().find_map(|h| {
-        if (h.start..h.end).contains(&handle) {
-            let index = ((handle - h.start) / h.step) as usize;
-            Some((h.heap.clone(), index, h.sampler))
-        } else {
-            None
-        }
-    })
+    let mut heaps = PUBLISHED_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+    heaps.retain(|h| h.start != start);
+    PUBLISHED_HEAPS_GEN.fetch_add(1, Ordering::Release);
 }
 
 const MAX_COLOR_TARGETS: usize = 8;
@@ -233,6 +269,10 @@ impl CompactStrides {
         slots[..s.len()].copy_from_slice(s);
         Some(Self { len: s.len() as u8, slots })
     }
+
+    fn matches(&self, s: &[u32]) -> bool {
+        s.len() == self.len as usize && &self.slots[..s.len()] == s
+    }
 }
 
 #[derive(Clone)]
@@ -264,6 +304,8 @@ struct PublishedPipes {
 }
 
 static PUBLISHED_PIPES: RwLock<Option<PublishedPipes>> = RwLock::new(None);
+/// Bumped under `PUBLISHED_PIPES.write()` on every mutation so per-list caches validate in one load (#9).
+static PUBLISHED_PIPES_GEN: AtomicU64 = AtomicU64::new(1);
 
 fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
     Some(match p {
@@ -290,8 +332,16 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
 }
 
 pub(super) fn reset_all() {
-    PUBLISHED_HEAPS.write().unwrap_or_else(|e| e.into_inner()).clear();
-    *PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner()) = None;
+    {
+        let mut heaps = PUBLISHED_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        heaps.clear();
+        PUBLISHED_HEAPS_GEN.fetch_add(1, Ordering::Release);
+    }
+    {
+        let mut pipes = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
+        *pipes = None;
+        PUBLISHED_PIPES_GEN.fetch_add(1, Ordering::Release);
+    }
 }
 
 pub(super) fn forget_pipeline(key: usize) {
@@ -302,12 +352,14 @@ pub(super) fn forget_pipeline(key: usize) {
     p.console_pipes.retain(|k, _| k.0 != key);
     p.rect_pipes.retain(|k, _| k.0 != key);
     p.guessed_pipes.retain(|k, _| k.0 != key);
+    PUBLISHED_PIPES_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub(super) fn publish_direct_pipe(t: &MetalTitle, key: usize, made: &Pipe<Metal>) {
     let Some(entry) = convert_pipe(t, made) else { return };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(Default::default).pipes.insert(key, entry);
+    PUBLISHED_PIPES_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub(super) fn publish_console_pipe(
@@ -321,6 +373,7 @@ pub(super) fn publish_console_pipe(
     };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(Default::default).console_pipes.insert((key, ct), entry);
+    PUBLISHED_PIPES_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub(super) fn publish_rect_pipe(
@@ -335,6 +388,7 @@ pub(super) fn publish_rect_pipe(
     };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(Default::default).rect_pipes.insert((key, ct, one), entry);
+    PUBLISHED_PIPES_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub(super) fn publish_guessed_pipe(
@@ -355,50 +409,87 @@ pub(super) fn publish_guessed_pipe(
     };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(Default::default).guessed_pipes.insert((key, ct, cs, rect, one), entry);
+    PUBLISHED_PIPES_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub(super) fn publish_thread_pipe(t: &MetalTitle, key: usize, made: &Pipe<Metal>) {
     let Some(entry) = convert_pipe(t, made) else { return };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(Default::default).thread_pipes.insert(key, entry);
+    PUBLISHED_PIPES_GEN.fetch_add(1, Ordering::Release);
 }
 
-fn lookup_compute(key: usize, thread_counted: bool) -> Option<PublishedPipe> {
-    let guard = PUBLISHED_PIPES.read().unwrap_or_else(|e| e.into_inner());
-    let p = guard.as_ref()?;
-    if thread_counted { p.thread_pipes.get(&key) } else { p.pipes.get(&key) }.cloned()
+const LIST_PIPE_CACHE_CAP: usize = 64;
+
+#[derive(Clone, Copy)]
+struct CachedHeapRange {
+    start: u64,
+    end: u64,
+    step: u64,
+    sampler: bool,
+    slot: u32,
 }
 
-fn lookup_graphics(
-    key: usize,
-    targets: &TargetFormats,
-    strides: &[u32],
+#[derive(Clone, Copy)]
+enum CachedCompute {
+    Compute { slot: u32, threads: [usize; 3] },
+    Refused(&'static str),
+    Other,
+}
+
+#[derive(Clone, Copy)]
+enum CachedGraphics {
+    Render {
+        slot: u32,
+        is_mesh: bool,
+        mesh_split: bool,
+        rect_strip: bool,
+        guessed: bool,
+    },
+    Skipped,
+    Refused(&'static str),
+    MeshRefused(MeshRefusal),
+    Compute,
+    Guess,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GraphicsLookupKey {
+    pipeline: usize,
+    targets: CompactTargets,
+    strides_idx: u16,
     rect: bool,
     one: bool,
-) -> Option<(PublishedPipe, bool)> {
-    let ct = CompactTargets::from_formats(targets)?;
-    let guard = PUBLISHED_PIPES.read().unwrap_or_else(|e| e.into_inner());
-    let p = guard.as_ref()?;
-    let base = if rect {
-        p.rect_pipes.get(&(key, ct, one))?
-    } else {
-        p.pipes.get(&key).or_else(|| p.console_pipes.get(&(key, ct)))?
-    };
-    match base {
-        PublishedPipe::Guess => {
-            let cs = CompactStrides::from_slice(strides)?;
-            let resolved = p.guessed_pipes.get(&(key, ct, cs, rect, one))?.clone();
-            Some((resolved, true))
-        }
-        other => Some((other.clone(), false)),
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Span {
+    start: u32,
+    len: u16,
+}
+
+impl Span {
+    fn range(self) -> Range<usize> {
+        let s = self.start as usize;
+        s..s + usize::from(self.len)
     }
 }
 
-enum FastCmd<B: GraphicsBackend> {
+#[derive(Clone, Copy)]
+enum FastRootEntry {
+    None,
+    View(u64),
+    Table(u32, usize),
+    Constants(Span),
+}
+
+/// The interned compute pipeline slot and root-entry span an ambient pass after a dispatch reads.
+type AmbientCompute = (u32, Span);
+
+enum FastCmd {
     Dispatch {
-        pso: Arc<TitleOwned<ComputePso<B>>>,
-        scalars: Vec<Option<Root<B>>>,
-        tables: Vec<Option<(u32, usize)>>,
+        pso: u32,
+        roots: Span,
         heaps: (Option<u32>, Option<u32>),
         groups: [usize; 3],
         threads: [u32; 3],
@@ -407,14 +498,12 @@ enum FastCmd<B: GraphicsBackend> {
         records: (u32, u32),
     },
     Draw {
-        pso: Arc<TitleOwned<B::RenderPipeline>>,
-        binding: Option<Arc<TitleOwned<Binding>>>,
+        pipe: u32,
         topology: Topology,
-        scalars: Vec<Option<Root<B>>>,
-        tables: Vec<Option<(u32, usize)>>,
+        roots: Span,
         heaps: (Option<u32>, Option<u32>),
         targets: u32,
-        vertex: Vec<(usize, u64, u32)>,
+        vertex: Span,
         index: Option<(u64, u32, bool)>,
         state: DrawState,
         call: DrawCall,
@@ -422,29 +511,74 @@ enum FastCmd<B: GraphicsBackend> {
         count: Option<(u64, u32)>,
         records: (u32, u32),
     },
+    /// Ambient pass after the dispatch or draw recorded just before (`ambient::after`), decided
+    /// at record time; the request is built under `TITLE` (it reads the pipeline's table slots).
+    Ambient {
+        role: super::ambient::Role,
+        compute: Option<AmbientCompute>,
+        targets: u32,
+    },
 }
+
+type RenderPipeEntry<B> = (Arc<TitleOwned<<B as GraphicsBackend>::RenderPipeline>>, Option<Arc<TitleOwned<Binding>>>);
 
 pub(crate) struct FastState<B: GraphicsBackend> {
     heaps: Vec<Arc<TitleOwned<NativeHeap<B>>>>,
+    heaps_gen: u64,
+    heap_ranges: Vec<CachedHeapRange>,
+    compute_pipes: Vec<Arc<TitleOwned<ComputePso<B>>>>,
+    render_pipes: Vec<RenderPipeEntry<B>>,
+    pipes_gen: u64,
+    compute_cache: Vec<((usize, bool), CachedCompute)>,
+    graphics_cache: Vec<(GraphicsLookupKey, CachedGraphics)>,
+    graphics_strides: Vec<CompactStrides>,
     bound_heaps: Option<(Option<u32>, Option<u32>)>,
     compute_tables: Vec<Option<(u32, usize)>>,
     graphics_tables: Vec<Option<(u32, usize)>>,
+    compute_tables_gen: u64,
+    graphics_tables_gen: u64,
+    root_entries: Vec<FastRootEntry>,
+    root_words: Vec<u32>,
+    vertex_entries: Vec<(usize, u64, u32)>,
+    last_compute_roots: Option<(u64, u64, Span)>,
+    last_graphics_roots: Option<(u64, u64, Span)>,
+    last_vertex: Option<(u64, Span)>,
     target_sets: Vec<Targets<B>>,
     current_targets: u32,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
-    cmds: Vec<(usize, usize, FastCmd<B>)>,
+    cmds: Vec<(usize, usize, FastCmd)>,
+    /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
+    /// another submission of the list takes the synchronous path.
+    pub(super) taken: bool,
 }
 
 impl<B: GraphicsBackend> Default for FastState<B> {
     fn default() -> Self {
         Self {
             heaps: Vec::new(),
+            heaps_gen: 0,
+            heap_ranges: Vec::new(),
+            compute_pipes: Vec::new(),
+            render_pipes: Vec::new(),
+            pipes_gen: 0,
+            compute_cache: Vec::new(),
+            graphics_cache: Vec::new(),
+            graphics_strides: Vec::new(),
             bound_heaps: None,
             compute_tables: Vec::new(),
             graphics_tables: Vec::new(),
+            compute_tables_gen: 1,
+            graphics_tables_gen: 1,
+            root_entries: Vec::new(),
+            root_words: Vec::new(),
+            vertex_entries: Vec::new(),
+            last_compute_roots: None,
+            last_graphics_roots: None,
+            last_vertex: None,
             target_sets: Vec::new(),
             current_targets: u32::MAX,
             cmds: Vec::new(),
+            taken: false,
         }
     }
 }
@@ -463,21 +597,291 @@ impl<B: GraphicsBackend> FastState<B> {
         idx
     }
 
+    fn intern_compute_pipe(&mut self, pso: Arc<TitleOwned<ComputePso<B>>>) -> u32 {
+        if let Some(pos) = self.compute_pipes.iter().position(|p| Arc::ptr_eq(p, &pso)) {
+            return pos as u32;
+        }
+        let idx = self.compute_pipes.len() as u32;
+        self.compute_pipes.push(pso);
+        idx
+    }
+
+    fn intern_render_pipe(
+        &mut self,
+        pso: Arc<TitleOwned<B::RenderPipeline>>,
+        binding: Option<Arc<TitleOwned<Binding>>>,
+    ) -> u32 {
+        if let Some(pos) = self.render_pipes.iter().position(|(p, b)| {
+            Arc::ptr_eq(p, &pso)
+                && match (b, &binding) {
+                    (Some(a), Some(c)) => Arc::ptr_eq(a, c),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }) {
+            return pos as u32;
+        }
+        let idx = self.render_pipes.len() as u32;
+        self.render_pipes.push((pso, binding));
+        idx
+    }
+
+    fn clear_pipe_caches(&mut self, epoch: u64) {
+        self.compute_cache.clear();
+        self.graphics_cache.clear();
+        self.graphics_strides.clear();
+        self.pipes_gen = epoch;
+    }
+
     fn set_table(&mut self, compute: bool, slot: usize, val: Option<(u32, usize)>) {
-        let tables = if compute { &mut self.compute_tables } else { &mut self.graphics_tables };
+        let (tables, epoch) = if compute {
+            (&mut self.compute_tables, &mut self.compute_tables_gen)
+        } else {
+            (&mut self.graphics_tables, &mut self.graphics_tables_gen)
+        };
         if val.is_none() && slot >= tables.len() {
             return;
         }
         if tables.len() <= slot {
             tables.resize(slot + 1, None);
         }
-        tables[slot] = val;
+        if tables[slot] != val {
+            tables[slot] = val;
+            *epoch += 1;
+        }
+    }
+
+    fn record_roots(&mut self, compute: bool, scalars: &[Option<Root<B>>], scalar_gen: u64) -> Span {
+        let (tables_gen, cached) = if compute {
+            (self.compute_tables_gen, self.last_compute_roots)
+        } else {
+            (self.graphics_tables_gen, self.last_graphics_roots)
+        };
+        if let Some((sg, tg, span)) = cached
+            && sg == scalar_gen
+            && tg == tables_gen
+        {
+            return span;
+        }
+        let tables = if compute { &self.compute_tables } else { &self.graphics_tables };
+        let len = scalars.len().max(tables.len());
+        let start = self.root_entries.len() as u32;
+        self.root_entries.reserve(len);
+        for slot in 0..len {
+            if let Some(Some((h_slot, idx))) = tables.get(slot) {
+                self.root_entries.push(FastRootEntry::Table(*h_slot, *idx));
+                continue;
+            }
+            let entry = match scalars.get(slot).and_then(Option::as_ref) {
+                None => FastRootEntry::None,
+                Some(Root::View(a)) => FastRootEntry::View(*a),
+                Some(Root::Constants(words)) => {
+                    let w_start = self.root_words.len() as u32;
+                    let w_len = words.len().min(usize::from(u16::MAX));
+                    self.root_words.extend_from_slice(&words[..w_len]);
+                    FastRootEntry::Constants(Span { start: w_start, len: w_len as u16 })
+                }
+                // Tables are dematerialized before an off-lock snapshot. One left here would
+                // hold a heap `Rc` off the lock: leave it unset instead of panicking (#19).
+                Some(Root::Table(..)) => {
+                    debug_assert!(false, "a root table in an off-lock snapshot");
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!("a root table in an off-lock snapshot is left unset (first time)")
+                    });
+                    FastRootEntry::None
+                }
+            };
+            self.root_entries.push(entry);
+        }
+        let span = Span { start, len: len.min(usize::from(u16::MAX)) as u16 };
+        if compute {
+            self.last_compute_roots = Some((scalar_gen, tables_gen, span));
+        } else {
+            self.last_graphics_roots = Some((scalar_gen, tables_gen, span));
+        }
+        span
+    }
+
+    fn record_vertex(&mut self, mesh: bool, vertex: &BTreeMap<usize, (u64, u32)>, vertex_gen: u64) -> Span {
+        if mesh || vertex.is_empty() {
+            return Span::default();
+        }
+        if let Some((vg, span)) = self.last_vertex
+            && vg == vertex_gen
+        {
+            return span;
+        }
+        let start = self.vertex_entries.len() as u32;
+        self.vertex_entries.extend(vertex.iter().map(|(&slot, &(addr, size))| (slot, addr, size)));
+        let span = Span { start, len: vertex.len().min(usize::from(u16::MAX)) as u16 };
+        self.last_vertex = Some((vertex_gen, span));
+        span
+    }
+
+    fn clear_arenas(&mut self) {
+        self.root_entries.clear();
+        self.root_words.clear();
+        self.vertex_entries.clear();
+        self.last_compute_roots = None;
+        self.last_graphics_roots = None;
+        self.last_vertex = None;
     }
 }
 
 type ResolvedHeaps = (Option<Rc<NativeHeap<Metal>>>, Option<Rc<NativeHeap<Metal>>>);
 
 impl FastState<Metal> {
+    fn resolve_heap_slot(&mut self, handle: u64) -> Option<(u32, usize, bool)> {
+        let epoch = PUBLISHED_HEAPS_GEN.load(Ordering::Acquire);
+        if self.heaps_gen == epoch {
+            for r in &self.heap_ranges {
+                if (r.start..r.end).contains(&handle) {
+                    return Some((r.slot, ((handle - r.start) / r.step) as usize, r.sampler));
+                }
+            }
+        }
+        let heaps = PUBLISHED_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let locked_gen = PUBLISHED_HEAPS_GEN.load(Ordering::Acquire);
+        if self.heaps_gen != locked_gen {
+            self.heap_ranges.clear();
+            self.heaps_gen = locked_gen;
+        }
+        let found = heaps.iter().find(|h| (h.start..h.end).contains(&handle))?;
+        let (start, end, step, sampler, heap) =
+            (found.start, found.end, found.step, found.sampler, found.heap.clone());
+        drop(heaps);
+        let slot = self.intern_heap(heap);
+        if !self.heap_ranges.iter().any(|r| r.start == start) {
+            self.heap_ranges.push(CachedHeapRange { start, end, step, sampler, slot });
+        }
+        Some((slot, ((handle - start) / step) as usize, sampler))
+    }
+
+    fn resolve_compute(&mut self, key: usize, thread_counted: bool) -> Option<CachedCompute> {
+        let epoch = PUBLISHED_PIPES_GEN.load(Ordering::Acquire);
+        if self.pipes_gen == epoch
+            && let Some(pos) = self.compute_cache.iter().rposition(|(k, _)| *k == (key, thread_counted))
+        {
+            let entry = self.compute_cache[pos].1;
+            let last = self.compute_cache.len() - 1;
+            if pos != last {
+                self.compute_cache.swap(pos, last);
+            }
+            return Some(entry);
+        }
+        let guard = PUBLISHED_PIPES.read().unwrap_or_else(|e| e.into_inner());
+        let locked_gen = PUBLISHED_PIPES_GEN.load(Ordering::Acquire);
+        if self.pipes_gen != locked_gen {
+            self.clear_pipe_caches(locked_gen);
+        }
+        let p = guard.as_ref()?;
+        let found = if thread_counted { p.thread_pipes.get(&key) } else { p.pipes.get(&key) }?;
+        let cloned = found.clone();
+        drop(guard);
+        let cached = match cloned {
+            PublishedPipe::Compute { pso, threads } => {
+                let slot = self.intern_compute_pipe(pso);
+                CachedCompute::Compute { slot, threads }
+            }
+            PublishedPipe::Refused(w) => CachedCompute::Refused(w),
+            _ => CachedCompute::Other,
+        };
+        if self.compute_cache.len() >= LIST_PIPE_CACHE_CAP {
+            self.compute_cache.remove(0);
+        }
+        self.compute_cache.push(((key, thread_counted), cached));
+        Some(cached)
+    }
+
+    fn resolve_graphics(
+        &mut self,
+        pipeline: usize,
+        targets: &TargetFormats,
+        strides: &[u32],
+        rect: bool,
+        one: bool,
+    ) -> Option<CachedGraphics> {
+        let ct = CompactTargets::from_formats(targets)?;
+        let epoch = PUBLISHED_PIPES_GEN.load(Ordering::Acquire);
+        if self.pipes_gen == epoch {
+            let mut hit_pos = None;
+            for (pos, (k, _)) in self.graphics_cache.iter().enumerate().rev() {
+                if k.pipeline == pipeline
+                    && k.rect == rect
+                    && k.one == one
+                    && k.targets == ct
+                    && (k.strides_idx == u16::MAX
+                        || self.graphics_strides[k.strides_idx as usize].matches(strides))
+                {
+                    hit_pos = Some(pos);
+                    break;
+                }
+            }
+            if let Some(pos) = hit_pos {
+                let entry = self.graphics_cache[pos].1;
+                let last = self.graphics_cache.len() - 1;
+                if pos != last {
+                    self.graphics_cache.swap(pos, last);
+                }
+                return Some(entry);
+            }
+        }
+        let guard = PUBLISHED_PIPES.read().unwrap_or_else(|e| e.into_inner());
+        let locked_gen = PUBLISHED_PIPES_GEN.load(Ordering::Acquire);
+        if self.pipes_gen != locked_gen {
+            self.clear_pipe_caches(locked_gen);
+        }
+        let p = guard.as_ref()?;
+        let base = if rect {
+            p.rect_pipes.get(&(pipeline, ct, one))?
+        } else {
+            p.pipes.get(&pipeline).or_else(|| p.console_pipes.get(&(pipeline, ct)))?
+        };
+        let (found, guessed, cs_opt) = match base {
+            PublishedPipe::Guess => {
+                let cs = CompactStrides::from_slice(strides)?;
+                let resolved = p.guessed_pipes.get(&(pipeline, ct, cs, rect, one))?.clone();
+                (resolved, true, Some(cs))
+            }
+            other => (other.clone(), false, None),
+        };
+        drop(guard);
+        let cached = match found {
+            PublishedPipe::Render { pso, binding, is_mesh, mesh_split, rect_strip } => {
+                let slot = self.intern_render_pipe(pso, binding);
+                CachedGraphics::Render { slot, is_mesh, mesh_split, rect_strip, guessed }
+            }
+            PublishedPipe::Skipped => CachedGraphics::Skipped,
+            PublishedPipe::Refused(w) => CachedGraphics::Refused(w),
+            PublishedPipe::MeshRefused(r) => CachedGraphics::MeshRefused(r),
+            PublishedPipe::Compute { .. } => CachedGraphics::Compute,
+            PublishedPipe::Guess => CachedGraphics::Guess,
+        };
+        let strides_idx = match cs_opt {
+            Some(cs) => {
+                if let Some(pos) = self.graphics_strides.iter().position(|s| *s == cs) {
+                    pos as u16
+                } else if self.graphics_strides.len() < LIST_PIPE_CACHE_CAP {
+                    let idx = self.graphics_strides.len() as u16;
+                    self.graphics_strides.push(cs);
+                    idx
+                } else {
+                    return Some(cached);
+                }
+            }
+            None => u16::MAX,
+        };
+        if self.graphics_cache.len() >= LIST_PIPE_CACHE_CAP {
+            self.graphics_cache.remove(0);
+        }
+        self.graphics_cache.push((
+            GraphicsLookupKey { pipeline, targets: ct, strides_idx, rect, one },
+            cached,
+        ));
+        Some(cached)
+    }
+
     fn intern_heap_rc(&mut self, t: &MetalTitle, rc: Rc<NativeHeap<Metal>>) -> u32 {
         if let Some(pos) = self.heaps.iter().position(|h| Rc::ptr_eq(h.get(t), &rc)) {
             return pos as u32;
@@ -487,41 +891,28 @@ impl FastState<Metal> {
         idx
     }
 
-    fn resolve_roots(
-        heaps: &[Arc<TitleOwned<NativeHeap<Metal>>>],
-        t: &MetalTitle,
-        mut scalars: Vec<Option<Root<Metal>>>,
-        tables: Vec<Option<(u32, usize)>>,
-    ) -> Vec<Option<Root<Metal>>> {
-        if scalars.len() < tables.len() {
-            scalars.resize_with(tables.len(), || None);
-        }
-        for (slot, entry) in tables.into_iter().enumerate() {
-            if let Some((h_slot, idx)) = entry {
-                let heap = heaps[h_slot as usize].get(t).clone();
-                scalars[slot] = Some(Root::Table(heap, idx));
-            }
-        }
-        scalars
-    }
-
-    fn resolve_roots_ref(
-        heaps: &[Arc<TitleOwned<NativeHeap<Metal>>>],
-        t: &MetalTitle,
-        scalars: &[Option<Root<Metal>>],
-        tables: &[Option<(u32, usize)>],
-    ) -> Vec<Option<Root<Metal>>> {
-        let len = scalars.len().max(tables.len());
-        let mut out = Vec::with_capacity(len);
-        for slot in 0..len {
-            if let Some(Some((h_slot, idx))) = tables.get(slot) {
-                let heap = heaps[*h_slot as usize].get(t).clone();
-                out.push(Some(Root::Table(heap, *idx)));
-            } else {
-                out.push(scalars.get(slot).cloned().flatten());
-            }
+    fn resolve_roots_span(&self, t: &MetalTitle, span: Span) -> Vec<Option<Root<Metal>>> {
+        let entries = &self.root_entries[span.range()];
+        let mut out = Vec::with_capacity(entries.len());
+        for &entry in entries {
+            out.push(match entry {
+                FastRootEntry::None => None,
+                FastRootEntry::View(a) => Some(Root::View(a)),
+                FastRootEntry::Table(h_slot, idx) => {
+                    Some(Root::Table(self.heaps[h_slot as usize].get(t).clone(), idx))
+                }
+                FastRootEntry::Constants(w) => Some(Root::Constants(self.root_words[w.range()].to_vec())),
+            });
         }
         out
+    }
+
+    fn resolve_vertex_span(&self, span: Span) -> Vec<(usize, u64, u32)> {
+        if span.len == 0 {
+            Vec::new()
+        } else {
+            self.vertex_entries[span.range()].to_vec()
+        }
     }
 
     fn resolve_heaps(
@@ -540,13 +931,12 @@ impl FastState<Metal> {
     }
 }
 
-impl FastCmd<Metal> {
-    fn to_cmd(&self, fast: &FastState<Metal>, t: &MetalTitle) -> Cmd<Metal> {
-        match self {
+impl FastCmd {
+    fn to_cmd(&self, fast: &FastState<Metal>, t: &MetalTitle) -> Option<Cmd<Metal>> {
+        Some(match self {
             FastCmd::Dispatch {
                 pso,
-                scalars,
-                tables,
+                roots,
                 heaps,
                 groups,
                 threads,
@@ -554,8 +944,8 @@ impl FastCmd<Metal> {
                 count,
                 records,
             } => Cmd::Dispatch {
-                pso: pso.get(t).clone(),
-                root: FastState::resolve_roots_ref(&fast.heaps, t, scalars, tables),
+                pso: fast.compute_pipes[*pso as usize].get(t).clone(),
+                root: fast.resolve_roots_span(t, *roots),
                 heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
                 groups: *groups,
                 threads: *threads,
@@ -564,11 +954,9 @@ impl FastCmd<Metal> {
                 records: *records,
             },
             FastCmd::Draw {
-                pso,
-                binding,
+                pipe,
                 topology,
-                scalars,
-                tables,
+                roots,
                 heaps,
                 targets,
                 vertex,
@@ -578,27 +966,85 @@ impl FastCmd<Metal> {
                 indirect,
                 count,
                 records,
-            } => Cmd::Draw {
-                pso: pso.get(t).clone(),
-                binding: binding.as_ref().map(|b| b.get(t).clone()),
-                topology: *topology,
-                root: FastState::resolve_roots_ref(&fast.heaps, t, scalars, tables),
-                heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
-                targets: if *targets == u32::MAX {
-                    Targets { color: Vec::new(), depth: None }
-                } else {
-                    fast.target_sets[*targets as usize].clone()
-                },
-                vertex: vertex.clone(),
-                index: *index,
-                state: *state,
-                call: *call,
-                indirect: *indirect,
-                count: *count,
-                records: *records,
-            },
-        }
+            } => {
+                let (pso, binding) = &fast.render_pipes[*pipe as usize];
+                Cmd::Draw {
+                    pso: pso.get(t).clone(),
+                    binding: binding.as_ref().map(|b| b.get(t).clone()),
+                    topology: *topology,
+                    root: fast.resolve_roots_span(t, *roots),
+                    heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
+                    targets: if *targets == u32::MAX {
+                        Targets { color: Vec::new(), depth: None }
+                    } else {
+                        fast.target_sets[*targets as usize].clone()
+                    },
+                    vertex: fast.resolve_vertex_span(*vertex),
+                    index: *index,
+                    state: *state,
+                    call: *call,
+                    indirect: *indirect,
+                    count: *count,
+                    records: *records,
+                }
+            }
+            FastCmd::Ambient { role, compute, targets } => {
+                return ambient_cmd(fast, t, *role, *compute, *targets);
+            }
+        })
     }
+}
+
+/// The `Cmd::Ambient` `ambient::after` would have appended after the recorded dispatch or draw.
+fn ambient_cmd(
+    fast: &FastState<Metal>,
+    t: &MetalTitle,
+    role: super::ambient::Role,
+    compute: Option<AmbientCompute>,
+    targets: u32,
+) -> Option<Cmd<Metal>> {
+    let pso = compute.map(|c| fast.compute_pipes[c.0 as usize].get(t).clone());
+    let request = super::ambient::request(role, pso.as_deref())?;
+    if request.stage.is_sky() {
+        let sky = fast.target_sets.get(targets as usize)?.color.first()?.clone();
+        return Some(Cmd::Ambient { request, root: Vec::new(), sky: Some(sky) });
+    }
+    let (_, roots) = compute?;
+    let root = fast.resolve_roots_span(t, roots);
+    Some(Cmd::Ambient { request, root, sky: None })
+}
+
+fn record_compute_roots(l: &mut MetalList) -> Span {
+    let (scalars, epoch) = l.list.compute_roots();
+    l.fast.record_roots(true, scalars, epoch)
+}
+
+fn record_draw_roots_and_vertex(l: &mut MetalList, mesh: bool) -> (Span, Span, Option<(u64, u32, bool)>, DrawState) {
+    let (scalars, r_gen) = l.list.graphics_roots();
+    let roots = l.fast.record_roots(false, scalars, r_gen);
+    let (v_map, v_gen) = l.list.vertex_state();
+    let vertex = l.fast.record_vertex(mesh, v_map, v_gen);
+    let (index, state) = l.list.draw_state(mesh);
+    (roots, vertex, index, state)
+}
+
+fn ambient_compute(l: &mut MetalList, pso: u32) {
+    if !super::ambient::on() {
+        return;
+    }
+    let Some(role) = crate::pipeline::ambient_role(l.pipeline as This) else { return };
+    let (seg, pos) = (l.done.len(), l.list.cmds_len());
+    let roots = record_compute_roots(l);
+    l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute: Some((pso, roots)), targets: u32::MAX }));
+}
+
+fn ambient_sky(l: &mut MetalList) {
+    if !super::ambient::on() {
+        return;
+    }
+    let Some(role) = crate::pipeline::ambient_role(l.pipeline as This) else { return };
+    let (seg, pos) = (l.done.len(), l.list.cmds_len());
+    l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute: None, targets: l.fast.current_targets }));
 }
 
 /// Builds submission segments directly from `l` under `TITLE` without mutating `l` or double-cloning.
@@ -609,10 +1055,22 @@ pub(super) fn build_segments(
     if l.fast.cmds.is_empty() {
         return l.segments(t);
     }
+    // Common case: pure fast-recorded list with no prior segments or locked commands to merge.
+    if l.done.is_empty() && l.list.cmds_len() == 0 {
+        let mut cmds = Vec::with_capacity(l.fast.cmds.len());
+        for (_, _, fcmd) in &l.fast.cmds {
+            if let Some(cmd) = fcmd.to_cmd(&l.fast, t) {
+                cmds.push(cmd);
+            }
+        }
+        return vec![(l.list.with_cmds_and_notes(cmds), l.waits_slice().to_vec())];
+    }
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
     for (seg, pos, fcmd) in &l.fast.cmds {
-        by_seg[(*seg).min(done_len)].push((*pos, fcmd.to_cmd(&l.fast, t)));
+        if let Some(cmd) = fcmd.to_cmd(&l.fast, t) {
+            by_seg[(*seg).min(done_len)].push((*pos, cmd));
+        }
     }
     let current_ins = by_seg.pop().unwrap_or_default();
     let mut out = Vec::with_capacity(done_len + 1);
@@ -627,65 +1085,215 @@ pub(super) fn build_segments(
     out
 }
 
-/// Scans `lists` and any held segments for heap-reading draws without materialising or cloning
+/// Scans `lists` and any held segments for texture names without cloning/merging `NativeList` segments.
+pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> baremetal_core::fast_hash::HashSet<usize> {
+    let mut tables = Vec::new();
+    let push_heap_table = |tables: &mut Vec<(u64, usize, usize, bool)>,
+                           h: &Rc<NativeHeap<Metal>>,
+                           slot: usize,
+                           at: usize,
+                           binding: Option<&Binding>| {
+        if h.kind == baremetal_backend::resources::HeapKind::Resource {
+            let span = super::host::NativeHost::table_span(h, slot, at, binding);
+            if !span.is_empty() {
+                tables.push((h.start, span.start, span.end, t.host.records_readable_heap(h)));
+            }
+        }
+    };
+    let push_list_cmds = |tables: &mut Vec<(u64, usize, usize, bool)>, list: &super::list::NativeList<Metal>| {
+        for cmd in &list.cmds {
+            let (root, binding) = match cmd {
+                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
+                Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
+                _ => continue,
+            };
+            for (slot, r) in root.iter().enumerate() {
+                if let Some(Root::Table(h, at)) = r {
+                    push_heap_table(tables, h, slot, *at, binding);
+                }
+            }
+        }
+    };
+    lists.each(|l| {
+        for (seg_list, _) in &l.done {
+            push_list_cmds(&mut tables, seg_list);
+        }
+        push_list_cmds(&mut tables, &l.list);
+        for (_, _, fcmd) in &l.fast.cmds {
+            let (roots, binding) = match fcmd {
+                FastCmd::Draw { pipe, roots, .. } => {
+                    (*roots, l.fast.render_pipes[*pipe as usize].1.as_ref().map(|b| &**b.get(t)))
+                }
+                FastCmd::Dispatch { pso, roots, .. } => {
+                    (*roots, l.fast.compute_pipes[*pso as usize].get(t).binding.as_ref())
+                }
+                _ => continue,
+            };
+            for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
+                if let FastRootEntry::Table(th_slot, at) = entry {
+                    let h = l.fast.heaps[th_slot as usize].get(t);
+                    push_heap_table(&mut tables, h, slot, at, binding);
+                }
+            }
+        }
+    });
+    for list in t.held.segments() {
+        push_list_cmds(&mut tables, list);
+    }
+    t.host.resources_named_from_tables(tables)
+}
+
+/// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning
 /// `NativeList` segments when `names_wanted()` is false (#230, #268).
-pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This]) {
+pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue::Lists) {
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
-    let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
-    let mut root_scratch: Vec<Root<Metal>> = Vec::new();
-    let mut slots: Vec<usize> = Vec::new();
-    for &raw in lists.iter().filter(|l| !l.is_null()) {
-        let list = crate::list::native(raw);
-        let l = list.lock().unwrap_or_else(|e| e.into_inner());
-        for (seg_list, _) in &l.done {
-            scan.visit_native_list(t, seg_list);
-        }
-        scan.visit_native_list(t, &l.list);
-        for (_, _, fcmd) in &l.fast.cmds {
-            let FastCmd::Draw {
-                binding: Some(b_arc),
-                scalars,
-                tables,
-                heaps: (Some(h_slot), _),
-                indirect,
-                ..
-            } = fcmd
-            else {
-                continue;
-            };
-            let b = b_arc.get(t);
-            if !super::textures::bake::is_heap_draw(b) {
-                continue;
-            }
-            let heap = l.fast.heaps[*h_slot as usize].get(t);
-            root_scratch.clear();
-            let len = scalars.len().max(tables.len());
-            slots.clear();
-            for slot in 0..len {
-                if let Some(Some((th_slot, idx))) = tables.get(slot) {
-                    let th = l.fast.heaps[*th_slot as usize].get(t).clone();
-                    slots.push(slot);
-                    root_scratch.push(Root::Table(th, *idx));
-                } else if let Some(Some(r)) = scalars.get(slot) {
-                    slots.push(slot);
-                    root_scratch.push(r.clone());
+    use super::textures::bake::{FastMode, HeapDrawScan, RootRef, is_heap_draw, scan_fast_mode};
+    let fast_mode = scan_fast_mode();
+    let mut scan = t.take_bake_scan_scratch(fast_mode == FastMode::On);
+    {
+        let _list_scan = baremetal_metal::frame_time::Timer::new(
+            baremetal_metal::frame_time::Metric::SyncNamedListScan,
+        );
+        let mut fast_verify = (fast_mode == FastMode::Verify)
+            .then(|| HeapDrawScan::new_fast_with_maps(t.host.memory(), true, t.host.mapping_list().1));
+        lists.each(|l| {
+            let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
+            for (seg_list, _) in &l.done {
+                scan.visit_native_list(t, seg_list);
+                if let Some(fs) = fast_verify.as_mut() {
+                    fs.visit_native_list(t, seg_list);
                 }
             }
-            scan.visit_draw(
-                t,
-                b,
-                heap,
-                slots.iter().copied().zip(root_scratch.iter()),
-                *indirect,
-            );
+            scan.visit_native_list(t, &l.list);
+            if let Some(fs) = fast_verify.as_mut() {
+                fs.visit_native_list(t, &l.list);
+            }
+            for (_, _, fcmd) in &l.fast.cmds {
+                let (b, roots, h_slot, indirect, dispatch) = match fcmd {
+                    FastCmd::Draw {
+                        pipe,
+                        roots,
+                        heaps: (Some(h_slot), _),
+                        indirect,
+                        ..
+                    } => {
+                        let Some(b_arc) = &l.fast.render_pipes[*pipe as usize].1 else { continue };
+                        (&**b_arc.get(t), *roots, h_slot, indirect, false)
+                    }
+                    FastCmd::Dispatch { pso, roots, heaps: (Some(h_slot), _), indirect, .. } => {
+                        let Some(b) = &l.fast.compute_pipes[*pso as usize].get(t).binding else { continue };
+                        (b, *roots, h_slot, indirect, true)
+                    }
+                    _ => continue,
+                };
+                if !is_heap_draw(b) {
+                    continue;
+                }
+                let heap = l.fast.heaps[*h_slot as usize].get(t);
+                root_refs.clear();
+                for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
+                    match entry {
+                        FastRootEntry::None => {}
+                        FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
+                        FastRootEntry::Table(th_slot, idx) => {
+                            let th = l.fast.heaps[th_slot as usize].get(t);
+                            root_refs.push((slot, RootRef::Table(th, idx)));
+                        }
+                        FastRootEntry::Constants(w) => {
+                            root_refs.push((slot, RootRef::Constants(&l.fast.root_words[w.range()])));
+                        }
+                    }
+                }
+                let roots = root_refs.iter().copied();
+                if dispatch {
+                    scan.visit_dispatch(t, b, heap, roots.clone(), *indirect);
+                    if let Some(fs) = fast_verify.as_mut() {
+                        fs.visit_dispatch(t, b, heap, roots, *indirect);
+                    }
+                } else {
+                    scan.visit_draw(t, b, heap, roots.clone(), *indirect);
+                    if let Some(fs) = fast_verify.as_mut() {
+                        fs.visit_draw(t, b, heap, roots, *indirect);
+                    }
+                }
+            }
+        });
+        if let Some(fs) = fast_verify {
+            let legacy_res = scan.found_sorted_by_work();
+            let fast_res = fs.found_sorted_by_work();
+            if legacy_res != fast_res {
+                let mut scan2 = HeapDrawScan::new_fast(t.host.memory(), false);
+                lists.each(|l| {
+                    let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
+                    for (seg_list, _) in &l.done {
+                        scan2.visit_native_list(t, seg_list);
+                    }
+                    scan2.visit_native_list(t, &l.list);
+                    for (_, _, fcmd) in &l.fast.cmds {
+                        let (b, roots, h_slot, indirect, dispatch) = match fcmd {
+                            FastCmd::Draw {
+                                pipe,
+                                roots,
+                                heaps: (Some(h_slot), _),
+                                indirect,
+                                ..
+                            } => {
+                                let Some(b_arc) = &l.fast.render_pipes[*pipe as usize].1 else { continue };
+                                (&**b_arc.get(t), *roots, h_slot, indirect, false)
+                            }
+                            FastCmd::Dispatch { pso, roots, heaps: (Some(h_slot), _), indirect, .. } => {
+                                let Some(b) = &l.fast.compute_pipes[*pso as usize].get(t).binding else { continue };
+                                (b, *roots, h_slot, indirect, true)
+                            }
+                            _ => continue,
+                        };
+                        if !is_heap_draw(b) {
+                            continue;
+                        }
+                        let heap = l.fast.heaps[*h_slot as usize].get(t);
+                        root_refs.clear();
+                        for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
+                            match entry {
+                                FastRootEntry::None => {}
+                                FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
+                                FastRootEntry::Table(th_slot, idx) => {
+                                    let th = l.fast.heaps[th_slot as usize].get(t);
+                                    root_refs.push((slot, RootRef::Table(th, idx)));
+                                }
+                                FastRootEntry::Constants(w) => {
+                                    root_refs.push((slot, RootRef::Constants(&l.fast.root_words[w.range()])));
+                                }
+                            }
+                        }
+                        let roots = root_refs.iter().copied();
+                        if dispatch {
+                            scan2.visit_dispatch(t, b, heap, roots, *indirect);
+                        } else {
+                            scan2.visit_draw(t, b, heap, roots, *indirect);
+                        }
+                    }
+                });
+                if scan2.found_sorted_by_work() == legacy_res {
+                    baremetal_metal::frame_time::count(
+                        baremetal_metal::frame_time::Metric::BakeScanFastMismatch,
+                        1,
+                    );
+                    tracing::warn!(
+                        legacy_draws = legacy_res[0].iter().map(|(_, v)| v.len()).sum::<usize>(),
+                        fast_draws = fast_res[0].iter().map(|(_, v)| v.len()).sum::<usize>(),
+                        legacy_dispatches = legacy_res[1].iter().map(|(_, v)| v.len()).sum::<usize>(),
+                        fast_dispatches = fast_res[1].iter().map(|(_, v)| v.len()).sum::<usize>(),
+                        "BAREMETAL_BAKE_SCAN_FAST=verify: fast list scan disagreed with legacy scan"
+                    );
+                } else {
+                    tracing::debug!("BAREMETAL_BAKE_SCAN_FAST=verify: transient concurrent mutation during list scan");
+                }
+            }
         }
     }
-    let held: Vec<Rc<super::list::NativeList<Metal>>> = t.held.segments().cloned().collect();
-    for seg in &held {
-        scan.visit_native_list(t, seg);
-    }
+    t.scan_held(&mut scan);
     t.finish_heap_draw_scan(scan);
 }
 
@@ -730,65 +1338,11 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
     for (seg, pos, fcmd) in pending {
-        let cmd = match fcmd {
-            FastCmd::Dispatch {
-                pso,
-                scalars,
-                tables,
-                heaps,
-                groups,
-                threads,
-                indirect,
-                count,
-                records,
-            } => Cmd::Dispatch {
-                pso: pso.get(t).clone(),
-                root: FastState::resolve_roots(&l.fast.heaps, t, scalars, tables),
-                heaps: FastState::resolve_heaps(&l.fast.heaps, t, heaps),
-                groups,
-                threads,
-                indirect,
-                count,
-                records,
-            },
-            FastCmd::Draw {
-                pso,
-                binding,
-                topology,
-                scalars,
-                tables,
-                heaps,
-                targets,
-                vertex,
-                index,
-                state,
-                call,
-                indirect,
-                count,
-                records,
-            } => Cmd::Draw {
-                pso: pso.get(t).clone(),
-                binding: binding.map(|b| b.get(t).clone()),
-                topology,
-                root: FastState::resolve_roots(&l.fast.heaps, t, scalars, tables),
-                heaps: FastState::resolve_heaps(&l.fast.heaps, t, heaps),
-                targets: if targets == u32::MAX {
-                    Targets { color: Vec::new(), depth: None }
-                } else {
-                    l.fast.target_sets[targets as usize].clone()
-                },
-                vertex,
-                index,
-                state,
-                call,
-                indirect,
-                count,
-                records,
-            },
-        };
+        let Some(cmd) = fcmd.to_cmd(&l.fast, t) else { continue };
         let target_seg = seg.min(done_len);
         by_seg[target_seg].push((pos, cmd));
     }
+    l.fast.clear_arenas();
     let current = by_seg.pop().unwrap_or_default();
     for ((seg_list, _), ins) in l.done.iter_mut().zip(by_seg) {
         seg_list.merge_cmds(ins);
@@ -807,11 +1361,13 @@ pub(super) fn dematerialize_state(t: &MetalTitle, l: &mut MetalList) {
     let s_slot = samp.map(|rc| l.fast.intern_heap_rc(t, rc));
     l.fast.bound_heaps = Some((r_slot, s_slot));
     l.fast.compute_tables.clear();
+    l.fast.compute_tables_gen += 1;
     for (slot, rc, idx) in l.list.take_all_root_tables(true) {
         let h_slot = l.fast.intern_heap_rc(t, rc);
         l.fast.set_table(true, slot, Some((h_slot, idx)));
     }
     l.fast.graphics_tables.clear();
+    l.fast.graphics_tables_gen += 1;
     for (slot, rc, idx) in l.list.take_all_root_tables(false) {
         let h_slot = l.fast.intern_heap_rc(t, rc);
         l.fast.set_table(false, slot, Some((h_slot, idx)));
@@ -846,17 +1402,19 @@ pub(super) fn try_root_table(this: This, compute: bool, slot: u32, handle: u64) 
     if !enabled() {
         return false;
     }
-    if let Some((heap, index, _)) = find_published_heap(handle) {
-        let _ = glue::with_plain_list_inner(this, |l| {
-            if let Some(old) = l.list.take_root_table(compute, slot as usize) {
-                retire_root(old);
-            }
-            let h_slot = l.fast.intern_heap(heap);
-            l.fast.set_table(compute, slot as usize, Some((h_slot, index)));
-        });
+    let Some(bound) = glue::with_plain_list_inner(this, |l| {
+        let Some((h_slot, index, _)) = l.fast.resolve_heap_slot(handle) else {
+            return false;
+        };
+        if let Some(old) = l.list.take_root_table(compute, slot as usize) {
+            retire_root(old);
+        }
+        l.fast.set_table(compute, slot as usize, Some((h_slot, index)));
+        true
+    }) else {
         return true;
-    }
-    !glue::heap_defined(handle)
+    };
+    bound || !glue::heap_defined(handle)
 }
 
 /// Attempts `SetDescriptorHeaps` without `TITLE`. Returns `false` only if one of `heaps` is a newly
@@ -865,24 +1423,27 @@ pub(super) fn try_set_heaps(this: This, heaps: &[This]) -> bool {
     if !enabled() {
         return false;
     }
-    let (mut views, mut samplers) = (None, None);
+    let mut spans = Vec::with_capacity(heaps.len());
     for &h in heaps {
-        let Some((start, sampler, _)) = crate::descriptor::span(h) else {
-            continue;
-        };
-        let Some((published, _, is_sampler)) = find_published_heap(start) else {
-            if glue::heap_defined(start) {
-                return false;
-            }
-            continue;
-        };
-        if sampler || is_sampler {
-            samplers = Some(published);
-        } else {
-            views = Some(published);
+        if let Some((start, sampler, _)) = crate::descriptor::span(h) {
+            spans.push((start, sampler));
         }
     }
-    let _ = glue::with_plain_list_inner(this, |l| {
+    glue::with_plain_list_inner(this, |l| {
+        let (mut v_slot, mut s_slot) = (None, None);
+        for &(start, sampler) in &spans {
+            let Some((h_slot, _, is_sampler)) = l.fast.resolve_heap_slot(start) else {
+                if glue::heap_defined(start) {
+                    return false;
+                }
+                continue;
+            };
+            if sampler || is_sampler {
+                s_slot = Some(h_slot);
+            } else {
+                v_slot = Some(h_slot);
+            }
+        }
         let (old_r, old_s) = l.list.take_heaps();
         if let Some(rc) = old_r {
             retire_heap(rc);
@@ -890,40 +1451,46 @@ pub(super) fn try_set_heaps(this: This, heaps: &[This]) -> bool {
         if let Some(rc) = old_s {
             retire_heap(rc);
         }
-        let v_slot = views.map(|h| l.fast.intern_heap(h));
-        let s_slot = samplers.map(|h| l.fast.intern_heap(h));
         l.fast.bound_heaps = Some((v_slot, s_slot));
-    });
-    true
+        true
+    })
+    .unwrap_or(true)
 }
 
 pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
-    if !glue::fast_recording_allowed() {
+    if !fast_allowed(glue::FAST_DISPATCH) {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
-        let Some(hit) = lookup_compute(l.pipeline, false) else {
+        if super::ambient::alpha_on()
+            && matches!(crate::pipeline::ambient_role(l.pipeline as This), Some(super::ambient::Role::Alpha(_)))
+        {
+            return false;
+        }
+        if super::metalfx::takes_lock(l) {
+            return false;
+        }
+        let Some(hit) = l.fast.resolve_compute(l.pipeline, false) else {
             return false;
         };
         match hit {
-            PublishedPipe::Compute { pso, .. } => {
+            CachedCompute::Compute { slot: pso, .. } => {
                 let groups = [x as usize, y as usize, z as usize];
-                if !skip_direct_dispatch(groups) {
+                let skip = skip_direct_dispatch(groups);
+                if !skip {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
-                    let scalars = l.list.snapshot_compute_roots();
-                    let tables = l.fast.compute_tables.clone();
+                    let roots = record_compute_roots(l);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
                     l.fast.cmds.push((
                         seg,
                         pos,
                         FastCmd::Dispatch {
                             pso,
-                            scalars,
-                            tables,
+                            roots,
                             heaps,
                             groups,
                             threads: [u32::MAX; 3],
@@ -933,46 +1500,53 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
                         },
                     ));
                 }
+                if !skip || groups.contains(&0) {
+                    ambient_compute(l, pso);
+                }
                 true
             }
-            PublishedPipe::Refused(w) => {
+            CachedCompute::Refused(w) => {
                 pipeline_trace::record(Work::Compute, Skip::from_reason(w), 1);
                 glue::dropped_for("a dispatch without a host compute pipeline", w);
                 true
             }
-            _ => false,
+            CachedCompute::Other => false,
         }
     })
     .unwrap_or(true)
 }
 
 pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
-    if !glue::fast_recording_allowed() {
+    if !fast_allowed(glue::FAST_THREADS) {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
-        let Some(hit) = lookup_compute(l.pipeline, true) else {
+        if super::ambient::alpha_on()
+            && matches!(crate::pipeline::ambient_role(l.pipeline as This), Some(super::ambient::Role::Alpha(_)))
+        {
+            return false;
+        }
+        let Some(hit) = l.fast.resolve_compute(l.pipeline, true) else {
             return false;
         };
         match hit {
-            PublishedPipe::Compute { pso, threads: per } => {
+            CachedCompute::Compute { slot: pso, threads: per } => {
                 let groups = std::array::from_fn(|d| (threads[d] as usize).div_ceil(per[d]));
-                if !skip_direct_dispatch(groups) {
+                let skip = skip_direct_dispatch(groups);
+                if !skip {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
-                    let scalars = l.list.snapshot_compute_roots();
-                    let tables = l.fast.compute_tables.clone();
+                    let roots = record_compute_roots(l);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
                     l.fast.cmds.push((
                         seg,
                         pos,
                         FastCmd::Dispatch {
                             pso,
-                            scalars,
-                            tables,
+                            roots,
                             heaps,
                             groups,
                             threads,
@@ -982,14 +1556,17 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
                         },
                     ));
                 }
+                if !skip || groups.contains(&0) {
+                    ambient_compute(l, pso);
+                }
                 true
             }
-            PublishedPipe::Refused(w) => {
+            CachedCompute::Refused(w) => {
                 pipeline_trace::record(Work::Compute, Skip::from_reason(w), 1);
                 glue::dropped_for("a dispatch of thread counts without a host compute pipeline", w);
                 true
             }
-            _ => false,
+            CachedCompute::Other => false,
         }
     })
     .unwrap_or(true)
@@ -1002,7 +1579,7 @@ pub(super) fn try_dispatch_mesh(
     count: Option<u64>,
     (stride, n): (u32, u32),
 ) -> bool {
-    if !glue::fast_recording_allowed() {
+    if !fast_allowed(glue::FAST_MESH) {
         return false;
     }
     let records = u64::from(n);
@@ -1013,27 +1590,24 @@ pub(super) fn try_dispatch_mesh(
             }
             return true;
         }
-        let Some((hit, _)) = lookup_graphics(l.pipeline, &l.targets, &l.strides, false, false) else {
+        let Some(hit) = l.fast.resolve_graphics(l.pipeline, &l.targets, &l.strides, false, false) else {
             return false;
         };
         let failure = match hit {
-            PublishedPipe::Render { pso, binding, is_mesh: true, mesh_split, .. } => {
+            CachedGraphics::Render { slot: pipe, is_mesh: true, mesh_split, .. } => {
                 let call = DrawCall::Mesh { groups };
                 if record.is_some() || !skip_direct_draw(&call) {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
-                    let (scalars, vertex, index, state) = l.list.snapshot_draw_state(true);
-                    let tables = l.fast.graphics_tables.clone();
+                    let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, true);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
                     l.fast.cmds.push((
                         seg,
                         pos,
                         FastCmd::Draw {
-                            pso,
-                            binding,
+                            pipe,
                             topology: Topology::Triangles,
-                            scalars,
-                            tables,
+                            roots,
                             heaps,
                             targets: l.fast.current_targets,
                             vertex,
@@ -1052,22 +1626,22 @@ pub(super) fn try_dispatch_mesh(
                 glue::mark_targets_drawn(&l.target_keys);
                 return true;
             }
-            PublishedPipe::MeshRefused(r) => {
+            CachedGraphics::MeshRefused(r) => {
                 pipeline_trace::record(Work::Mesh, Skip::Refused, n);
                 r
             }
-            PublishedPipe::Refused(reason) => {
+            CachedGraphics::Refused(reason) => {
                 pipeline_trace::record(Work::Mesh, Skip::from_reason(reason), n);
                 MeshRefusal::NoPipeline
             }
-            PublishedPipe::Skipped => {
+            CachedGraphics::Skipped => {
                 glue::warn_once("a mesh dispatch whose guessed 0x1c8 stage registers are undecoded");
                 MeshRefusal::NoPipeline
             }
-            PublishedPipe::Render { is_mesh: false, .. } | PublishedPipe::Compute { .. } => {
+            CachedGraphics::Render { is_mesh: false, .. } | CachedGraphics::Compute => {
                 MeshRefusal::NoPipeline
             }
-            PublishedPipe::Guess => return false,
+            CachedGraphics::Guess => return false,
         };
         for _ in 0..n {
             glue::refuse_mesh(failure, record.is_some());
@@ -1077,9 +1651,9 @@ pub(super) fn try_dispatch_mesh(
     .unwrap_or(true)
 }
 
+#[derive(Clone, Copy)]
 struct ResolvedDraw {
-    pso: Arc<TitleOwned<MetalRenderPipeline>>,
-    binding: Option<Arc<TitleOwned<Binding>>>,
+    pipe: u32,
     topology: Topology,
     strip: bool,
 }
@@ -1090,38 +1664,38 @@ enum FastGraphics {
     Miss,
 }
 
-fn resolve_fast_graphics(l: &MetalList, one: bool, records: u32) -> FastGraphics {
+fn resolve_fast_graphics(l: &mut MetalList, one: bool, records: u32) -> FastGraphics {
     if !l.targets_ready {
         glue::dropped("a draw of a pass whose render targets the host cannot make");
         return FastGraphics::Dropped;
     }
     let rect = l.topology == 17;
-    let Some((hit, guessed)) = lookup_graphics(l.pipeline, &l.targets, &l.strides, rect, one) else {
+    let Some(hit) = l.fast.resolve_graphics(l.pipeline, &l.targets, &l.strides, rect, one) else {
         return FastGraphics::Miss;
     };
-    let (pso, binding, is_mesh, rect_strip) = match hit {
-        PublishedPipe::Render { pso, binding, is_mesh, rect_strip, .. } => {
-            (pso, binding, is_mesh, rect_strip)
+    let (pipe, is_mesh, rect_strip, guessed) = match hit {
+        CachedGraphics::Render { slot, is_mesh, rect_strip, guessed, .. } => {
+            (slot, is_mesh, rect_strip, guessed)
         }
-        PublishedPipe::Skipped => {
+        CachedGraphics::Skipped => {
             glue::warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
             return FastGraphics::Dropped;
         }
-        PublishedPipe::Refused(w) => {
+        CachedGraphics::Refused(w) => {
             pipeline_trace::record(Work::Draw, Skip::from_reason(w), records);
             glue::dropped_for("a draw without a host render pipeline", w);
             return FastGraphics::Dropped;
         }
-        PublishedPipe::MeshRefused(_) => {
+        CachedGraphics::MeshRefused(_) => {
             pipeline_trace::record(Work::Draw, Skip::Refused, records);
             glue::dropped_for("a draw without a host render pipeline", "a mesh pipeline the host refused");
             return FastGraphics::Dropped;
         }
-        PublishedPipe::Compute { .. } => {
+        CachedGraphics::Compute => {
             glue::dropped_for("a draw without a host render pipeline", "a compute pipeline");
             return FastGraphics::Dropped;
         }
-        PublishedPipe::Guess => return FastGraphics::Miss,
+        CachedGraphics::Guess => return FastGraphics::Miss,
     };
     if is_mesh {
         glue::dropped("a draw of a mesh pipeline");
@@ -1137,7 +1711,7 @@ fn resolve_fast_graphics(l: &MetalList, one: bool, records: u32) -> FastGraphics
     } else {
         return FastGraphics::Miss;
     };
-    FastGraphics::Ready(ResolvedDraw { pso, binding, topology, strip })
+    FastGraphics::Ready(ResolvedDraw { pipe, topology, strip })
 }
 
 pub(super) fn try_draw_instanced(
@@ -1147,7 +1721,7 @@ pub(super) fn try_draw_instanced(
     first: u32,
     first_instance: u32,
 ) -> bool {
-    if !glue::fast_recording_allowed() {
+    if !fast_allowed(glue::FAST_DRAW) {
         return false;
     }
     glue::with_plain_list_inner(this, |l| match resolve_fast_graphics(l, false, 1) {
@@ -1168,18 +1742,15 @@ pub(super) fn try_draw_instanced(
             if !skip_direct_draw(&call) {
                 let seg = l.done.len();
                 let pos = l.list.cmds_len();
-                let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
-                let tables = l.fast.graphics_tables.clone();
+                let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, false);
                 let heaps = l.fast.bound_heaps.unwrap_or((None, None));
                 l.fast.cmds.push((
                     seg,
                     pos,
                     FastCmd::Draw {
-                        pso: r.pso,
-                        binding: r.binding,
+                        pipe: r.pipe,
                         topology: r.topology,
-                        scalars,
-                        tables,
+                        roots,
                         heaps,
                         targets: l.fast.current_targets,
                         vertex,
@@ -1191,6 +1762,7 @@ pub(super) fn try_draw_instanced(
                         records: (0, 1),
                     },
                 ));
+                ambient_sky(l);
             }
             glue::ENCODED.fetch_add(1, Ordering::Relaxed);
             glue::mark_targets_drawn(&l.target_keys);
@@ -1208,7 +1780,7 @@ pub(super) fn try_draw_indexed(
     base: i32,
     first_instance: u32,
 ) -> bool {
-    if !glue::fast_recording_allowed() {
+    if !fast_allowed(glue::FAST_DRAW) {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
@@ -1227,18 +1799,15 @@ pub(super) fn try_draw_indexed(
                     if !skip_direct_draw(&call) {
                         let seg = l.done.len();
                         let pos = l.list.cmds_len();
-                        let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
-                        let tables = l.fast.graphics_tables.clone();
+                        let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, false);
                         let heaps = l.fast.bound_heaps.unwrap_or((None, None));
                         l.fast.cmds.push((
                             seg,
                             pos,
                             FastCmd::Draw {
-                                pso: r.pso,
-                                binding: r.binding,
+                                pipe: r.pipe,
                                 topology: r.topology,
-                                scalars,
-                                tables,
+                                roots,
                                 heaps,
                                 targets: l.fast.current_targets,
                                 vertex,
@@ -1250,6 +1819,7 @@ pub(super) fn try_draw_indexed(
                                 records: (0, 1),
                             },
                         ));
+                        ambient_sky(l);
                     }
                     glue::ENCODED.fetch_add(1, Ordering::Relaxed);
                     glue::mark_targets_drawn(&l.target_keys);
@@ -1272,18 +1842,15 @@ pub(super) fn try_draw_indexed(
                 if !skip_direct_draw(&call) {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
-                    let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
-                    let tables = l.fast.graphics_tables.clone();
+                    let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, false);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
                     l.fast.cmds.push((
                         seg,
                         pos,
                         FastCmd::Draw {
-                            pso: r.pso,
-                            binding: r.binding,
+                            pipe: r.pipe,
                             topology: r.topology,
-                            scalars,
-                            tables,
+                            roots,
                             heaps,
                             targets: l.fast.current_targets,
                             vertex,
@@ -1295,6 +1862,7 @@ pub(super) fn try_draw_indexed(
                             records: (0, 1),
                         },
                     ));
+                    ambient_sky(l);
                 }
                 glue::ENCODED.fetch_add(1, Ordering::Relaxed);
                 glue::mark_targets_drawn(&l.target_keys);
@@ -1312,31 +1880,34 @@ pub(super) fn try_indirect_dispatch(
     records: u64,
     count: Option<u64>,
 ) -> bool {
-    if !glue::fast_recording_allowed() {
+    if !fast_allowed(glue::FAST_INDIRECT_DISPATCH) {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
         if glue::skip_builder_dispatches(l.pipeline, max) {
             return true;
         }
-        let Some(hit) = lookup_compute(l.pipeline, false) else {
+        if super::ambient::alpha_on()
+            && matches!(crate::pipeline::ambient_role(l.pipeline as This), Some(super::ambient::Role::Alpha(_)))
+        {
+            return false;
+        }
+        let Some(hit) = l.fast.resolve_compute(l.pipeline, false) else {
             return false;
         };
         match hit {
-            PublishedPipe::Compute { pso, .. } => {
+            CachedCompute::Compute { slot: pso, .. } => {
                 if max > 0 {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
-                    let scalars = l.list.snapshot_compute_roots();
-                    let tables = l.fast.compute_tables.clone();
+                    let roots = record_compute_roots(l);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
                     l.fast.cmds.push((
                         seg,
                         pos,
                         FastCmd::Dispatch {
                             pso,
-                            scalars,
-                            tables,
+                            roots,
                             heaps,
                             groups: [0; 3],
                             threads: [u32::MAX; 3],
@@ -1345,15 +1916,16 @@ pub(super) fn try_indirect_dispatch(
                             records: (stride, max),
                         },
                     ));
+                    ambient_compute(l, pso);
                 }
                 true
             }
-            PublishedPipe::Refused(w) => {
+            CachedCompute::Refused(w) => {
                 pipeline_trace::record(Work::Compute, Skip::from_reason(w), max);
                 glue::dropped_for("a dispatch without a host compute pipeline", w);
                 true
             }
-            _ => false,
+            CachedCompute::Other => false,
         }
     })
     .unwrap_or(true)
@@ -1367,7 +1939,7 @@ pub(super) fn try_indirect_draw(
     records: u64,
     count: Option<u64>,
 ) -> bool {
-    if !glue::fast_recording_allowed() {
+    if !fast_allowed(glue::FAST_INDIRECT_DRAW) {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
@@ -1406,18 +1978,15 @@ pub(super) fn try_indirect_draw(
                 if max > 0 {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
-                    let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
-                    let tables = l.fast.graphics_tables.clone();
+                    let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, false);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
                     l.fast.cmds.push((
                         seg,
                         pos,
                         FastCmd::Draw {
-                            pso: r.pso,
-                            binding: r.binding,
+                            pipe: r.pipe,
                             topology: r.topology,
-                            scalars,
-                            tables,
+                            roots,
                             heaps,
                             targets: l.fast.current_targets,
                             vertex,
@@ -1536,6 +2105,23 @@ mod tests {
         glue::install_test_render_pipeline(gfx_key, gfx_pso);
 
         (pso_key, gfx_key)
+    }
+
+    /// One line each time the set of switches that send recording through the locked path changes,
+    /// none while it stays the same (#16): a trace window opening at frame N is named.
+    #[test]
+    fn a_new_set_of_locked_switches_is_logged_once() {
+        let (last, name) = (AtomicU16::new(0), |i: usize| glue::FAST_RECORDING_OFF[i].0);
+        assert_eq!(locked_switches_change(&last, 0), None);
+        let at = |part| (0..16).find(|&i| name(i).contains(part)).unwrap();
+        let (p, a) = (at("TRACE_PASSES"), at("AMBIENT (without"));
+        let (passes, ambient) = (1 << p, 1 << a);
+        assert_eq!(locked_switches_change(&last, ambient), Some(vec![name(a)]));
+        assert_eq!(locked_switches_change(&last, ambient), None);
+        let both = locked_switches_change(&last, ambient | passes).expect("the window opened");
+        assert_eq!(both, [name(p), name(a)]);
+        assert_eq!(locked_switches_change(&last, ambient | passes), None);
+        assert_eq!(locked_switches_change(&last, ambient), Some(vec![name(a)]));
     }
 
     #[test]
@@ -1930,6 +2516,251 @@ mod tests {
         assert_eq!(materialized_seq, vec!["d1", "barrier", "d2", "barrier", "d3"]);
 
         glue::pipeline_released(pso_key as This);
+        crate::list::free_for_native_test(list);
+    }
+
+    #[test]
+    fn per_list_pipe_cache_interns_once_and_invalidates_on_forget() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let dxil_path =
+            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
+        let pso_obj = crate::pipeline::test_compute(b"list_local per-list pipe cache");
+        let pso_key = pso_obj as usize;
+        glue::install_compute_pipeline(pso_key, &dxil, [64, 1, 1])
+            .expect("install compute pipeline on macOS");
+
+        let list = crate::list::new_for_native_test();
+        let list_addr = list as usize;
+
+        // First dispatch populates the per-list cache; subsequent dispatches must hit it without
+        // taking PUBLISHED_PIPES.read() or cloning the pipeline Arc.
+        run_while_title_held(move || {
+            let l = list_addr as This;
+            glue::set_pipeline(l, pso_key as This);
+            assert!(try_dispatch(l, 1, 1, 1));
+        });
+
+        let (pipes_after_first, strong_after_first) = glue::with_plain_list_inner(list, |l| {
+            (l.fast.compute_pipes.len(), Arc::strong_count(&l.fast.compute_pipes[0]))
+        })
+        .expect("inspect list after first dispatch");
+        assert_eq!(pipes_after_first, 1);
+
+        // Hold PUBLISHED_PIPES write lock on this thread while a worker records 4 more dispatches:
+        // a hit on the per-list cache succeeds without ever touching PUBLISHED_PIPES.
+        let write_guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let l = list_addr as This;
+            let ok = (0..4).all(|i| try_dispatch(l, i + 2, 1, 1));
+            let _ = tx.send(ok);
+        });
+        let ok = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("per-list pipe cache must not block on PUBLISHED_PIPES");
+        drop(write_guard);
+        worker.join().expect("worker joined");
+        assert!(ok);
+
+        let (cmds_len, pipes_after_more, strong_after_more) = glue::with_plain_list_inner(list, |l| {
+            (
+                l.fast.cmds.len(),
+                l.fast.compute_pipes.len(),
+                Arc::strong_count(&l.fast.compute_pipes[0]),
+            )
+        })
+        .expect("inspect list after cached dispatches");
+        assert_eq!(cmds_len, 5);
+        assert_eq!(pipes_after_more, 1);
+        assert_eq!(strong_after_more, strong_after_first, "no Arc clones per dispatch");
+
+        // Forgetting the pipeline must invalidate the per-list cache so a further dispatch misses.
+        forget_pipeline(pso_key);
+        let after_forget = try_dispatch(list, 9, 1, 1);
+        assert!(!after_forget, "forgotten pipeline must miss per-list cache");
+
+        glue::pipeline_released(pso_key as This);
+        crate::list::free_for_native_test(list);
+    }
+
+    #[test]
+    fn per_list_heap_cache_hits_without_global_lock_and_invalidates_on_forget() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let list = crate::list::new_for_native_test();
+        let list_addr = list as usize;
+        let base = 0x5500_0000_0000u64;
+        let heap_rc = glue::with_title(|t| {
+            let heap = t
+                .host
+                .heap(baremetal_backend::resources::HeapKind::Resource, base, 16)
+                .expect("create heap");
+            publish_heap(t, base, base + 16 * 32, 32, false, &heap);
+            heap
+        })
+        .expect("title active");
+
+        // First root-table bind populates `l.fast.heap_ranges`.
+        assert!(try_root_table(list, true, 0, base + 32 * 2));
+        let (heaps_len, ranges_len, strong_first) = glue::with_plain_list_inner(list, |l| {
+            (l.fast.heaps.len(), l.fast.heap_ranges.len(), Arc::strong_count(&l.fast.heaps[0]))
+        })
+        .expect("inspect heap cache");
+        assert_eq!((heaps_len, ranges_len), (1, 1));
+
+        // Hold PUBLISHED_HEAPS write lock while worker binds another slot from the same heap.
+        let write_guard = PUBLISHED_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let l = list_addr as This;
+            let ok = try_root_table(l, true, 1, base + 32 * 5);
+            let _ = tx.send(ok);
+        });
+        let ok = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("per-list heap cache must not block on PUBLISHED_HEAPS");
+        drop(write_guard);
+        worker.join().expect("worker joined");
+        assert!(ok);
+
+        let (tables, strong_after) = glue::with_plain_list_inner(list, |l| {
+            (l.fast.compute_tables.clone(), Arc::strong_count(&l.fast.heaps[0]))
+        })
+        .expect("inspect bound tables");
+        assert_eq!(tables, vec![Some((0, 2)), Some((0, 5))]);
+        assert_eq!(strong_after, strong_first, "no Arc clone/drop on heap cache hit");
+
+        // Forgetting the heap must invalidate `heap_ranges` so lookup misses.
+        forget_heap(base);
+        let resolved_after = glue::with_plain_list_inner(list, |l| l.fast.resolve_heap_slot(base + 32))
+            .expect("inspect list");
+        assert!(resolved_after.is_none(), "forgotten heap must not hit per-list range cache");
+
+        glue::with_title(|_| drop(heap_rc));
+        crate::list::free_for_native_test(list);
+    }
+
+    #[test]
+    fn flat_root_arena_reuses_unchanged_spans_and_preserves_prior_mutations() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let dxil_path =
+            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
+        let pso_obj = crate::pipeline::test_compute(b"list_local flat root arena");
+        let pso_key = pso_obj as usize;
+        glue::install_compute_pipeline(pso_key, &dxil, [64, 1, 1])
+            .expect("install compute pipeline on macOS");
+
+        let base = 0x5600_0000_0000u64;
+        let heap_rc = glue::with_title(|t| {
+            let heap = t
+                .host
+                .heap(baremetal_backend::resources::HeapKind::Resource, base, 16)
+                .expect("create heap");
+            publish_heap(t, base, base + 16 * 32, 32, false, &heap);
+            heap
+        })
+        .expect("title active");
+
+        let list = crate::list::new_for_native_test();
+        let list_addr = list as usize;
+
+        run_while_title_held(move || {
+            let l = list_addr as This;
+            glue::set_pipeline(l, pso_key as This);
+            glue::with_plain_list_inner(l, |ml| {
+                set_root_constants(ml, true, 0, 0, &[10, 20]);
+                set_root_view(ml, true, 1, 0x1000);
+            });
+            assert!(try_root_table(l, true, 2, base + 32 * 3));
+            // Dispatches 1 & 2 share identical roots -> must reuse the same Span in the arena.
+            assert!(try_dispatch(l, 1, 1, 1));
+            assert!(try_dispatch(l, 2, 1, 1));
+            // Mutate constant word in-place -> dispatch 3 must record a fresh Span without
+            // altering dispatches 1 & 2.
+            glue::with_plain_list_inner(l, |ml| {
+                set_root_constants(ml, true, 0, 1, &[99]);
+            });
+            assert!(try_dispatch(l, 3, 1, 1));
+            // Mutate table slot -> dispatch 4 must record a fresh Span with new table index.
+            assert!(try_root_table(l, true, 2, base + 32 * 7));
+            assert!(try_dispatch(l, 4, 1, 1));
+        });
+
+        let (entries_len, spans, built) = glue::with_title(|t| {
+            glue::with_plain_list_inner(list, |l| {
+                let spans: Vec<Span> = l
+                    .fast
+                    .cmds
+                    .iter()
+                    .map(|(_, _, c)| match c {
+                        FastCmd::Dispatch { roots, .. } => *roots,
+                        _ => panic!("expected dispatch"),
+                    })
+                    .collect();
+                let segs = build_segments(t, l);
+                assert_eq!(segs.len(), 1);
+                let summaries: Vec<(Vec<u32>, u64, usize)> = segs[0]
+                    .0
+                    .cmds
+                    .iter()
+                    .map(|c| match c {
+                        Cmd::Dispatch { root, .. } => {
+                            let words = match root[0].as_ref() {
+                                Some(Root::Constants(w)) => w.clone(),
+                                _ => panic!("expected constants"),
+                            };
+                            let view = match root[1].as_ref() {
+                                Some(Root::View(a)) => *a,
+                                _ => panic!("expected view"),
+                            };
+                            let idx = match root[2].as_ref() {
+                                Some(Root::Table(_, i)) => *i,
+                                _ => panic!("expected table"),
+                            };
+                            (words, view, idx)
+                        }
+                        _ => panic!("expected dispatch"),
+                    })
+                    .collect();
+                (l.fast.root_entries.len(), spans, summaries)
+            })
+        })
+        .flatten()
+        .expect("inspected built segments");
+
+        // 4 dispatches, 3 distinct root states (3 slots each -> 9 entries, not 12).
+        assert_eq!(spans[0], spans[1], "identical consecutive dispatches reuse Span");
+        assert_ne!(spans[1], spans[2], "in-place constant update allocates fresh Span");
+        assert_ne!(spans[2], spans[3], "table update allocates fresh Span");
+        assert_eq!(entries_len, 9);
+        assert_eq!(
+            built,
+            vec![
+                (vec![10, 20], 0x1000, 3),
+                (vec![10, 20], 0x1000, 3),
+                (vec![10, 99], 0x1000, 3),
+                (vec![10, 99], 0x1000, 7),
+            ]
+        );
+
+        // Verify `materialize` produces identical commands and clears the arenas.
+        let (mat_count, arena_after) = glue::with_list(list, |_, l| {
+            (l.list.cmds.len(), (l.fast.root_entries.len(), l.fast.root_words.len()))
+        })
+        .expect("materialized list");
+        assert_eq!(mat_count, 4);
+        assert_eq!(arena_after, (0, 0));
+
+        forget_heap(base);
+        glue::pipeline_released(pso_key as This);
+        glue::with_title(|_| drop(heap_rc));
         crate::list::free_for_native_test(list);
     }
 }

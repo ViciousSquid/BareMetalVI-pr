@@ -129,32 +129,16 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    #[cfg(target_os = "macos")]
-    if !this.is_null() && object::refs(this) == 1 {
+    object::release_boxed_with::<Queue>(this, |_| {
+        #[cfg(target_os = "macos")]
         crate::native::glue::queue_released(this);
-    }
-    object::release_boxed::<Queue>(this)
+    })
 }
 
 /// Queues the lists' host lists behind what the queue holds, and runs what
 /// may run (`crate::hold`; decision 0007).
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
-        return;
-    }
-    #[cfg(windows)]
-    if crate::host::host().is_some() {
-        // SAFETY: the title passes `count` lists.
-        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        let mut held = held();
-        for &l in lists {
-            for segment in crate::list::segments(l) {
-                let waits = segment.waits();
-                held.push(this as usize, Item::Segment(segment, waits));
-            }
-        }
-        account().submissions += 1;
-        pump(&mut held, Why::Submission);
         return;
     }
     #[cfg(target_os = "macos")]
@@ -176,45 +160,18 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
 /// CPU fence call, PresentX, or our timer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Why {
-    Submission,
-    Signal,
-    Wait,
     Fence,
     Present,
-    Timer,
-}
-
-#[cfg(windows)]
-use crate::hold::Item;
-
-/// Every queue's held work.
-#[cfg(windows)]
-type Holding = crate::hold::Held<std::sync::Arc<crate::host::HostList>>;
-
-#[cfg(windows)]
-static HELD: std::sync::Mutex<Holding> = std::sync::Mutex::new(crate::hold::Held::new());
-
-#[cfg(windows)]
-fn held() -> std::sync::MutexGuard<'static, Holding> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {
-    #[cfg(windows)]
-    pump(&mut held(), why);
-    #[cfg(not(windows))]
     let _ = why;
 }
 
 /// The same unless another thread is at it (calls that poll: a fence's
 /// value, our timer).
 pub(crate) fn pump_held_if_free(why: Why) {
-    #[cfg(windows)]
-    if let Ok(mut held) = HELD.try_lock() {
-        pump(&mut held, why);
-    }
-    #[cfg(not(windows))]
     let _ = why;
 }
 
@@ -222,163 +179,6 @@ pub(crate) fn pump_held_if_free(why: Why) {
 // shortcut: a safety valve against a wait nothing satisfies (a write we do
 // not make), which would hold the title's fences until its 30 s watchdog
 // ends the run; counted and logged, remove once runs show it never fires.
-#[cfg(windows)]
-const VALVE: std::time::Duration = std::time::Duration::from_secs(10);
-
-#[cfg(windows)]
-fn pump(held: &mut Holding, why: Why) {
-    if held.is_empty() {
-        return;
-    }
-    let Some(host) = crate::host::host() else { return };
-    let read = read_value;
-    for (queue, waits) in held.force_older_than(VALVE) {
-        account().forced += 1;
-        tracing::warn!(queue = kind(queue), ?waits, "held work runs without its waits after {VALVE:?} (safety valve)");
-    }
-    let fence = |f: usize| crate::fence::value(f as This);
-    let started = std::time::Instant::now();
-    let mut ran = std::time::Duration::ZERO;
-    let mut run = |_: usize, segments: Vec<std::sync::Arc<crate::host::HostList>>| {
-        let lists: Vec<&crate::host::HostList> = segments.iter().map(|s| &**s).collect();
-        let at = std::time::Instant::now();
-        host.execute(&lists);
-        ran += at.elapsed();
-        drop(lists);
-        segments.into_iter().for_each(crate::list::recycle);
-    };
-    let mut signal = |f: usize, value: u64| {
-        crate::fence::set(f as This, value);
-        crate::fence::let_go(f as This);
-        true
-    };
-    let pumped = held.pump(&mut crate::hold::World {
-        read: &read,
-        fence: &fence,
-        run: &mut run,
-        signal: &mut signal,
-    });
-    if pumped.segments > 0 || pumped.unknown > 0 {
-        let mut a = account();
-        a.pump += started.elapsed().saturating_sub(ran);
-        a.pieces += pumped.pieces;
-        a.segments += pumped.segments;
-        a.unknown += pumped.unknown;
-        for (queue, waited) in pumped.waited {
-            a.released.push((kind(queue), waited, why));
-        }
-    }
-    // Once work stays held, a timer tests it every 2 ms: memory the title
-    // writes from the CPU, or the valve, may let it go with no call of ours.
-    if held.blocked(&read).is_empty() {
-        return;
-    }
-    static TIMER: std::sync::Once = std::sync::Once::new();
-    TIMER.call_once(|| {
-        let _ = std::thread::Builder::new().name("baremetal held work".into()).spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            pump_held_if_free(Why::Timer);
-        });
-    });
-}
-
-/// The value a wait tests (4 or 8 bytes), if the memory can be read.
-#[cfg(windows)]
-fn read_value(address: u64, bytes: u8) -> Option<u64> {
-    let mut value = [0u8; 8];
-    crate::host::read_into(address as *const u8, &mut value[..usize::from(bytes.min(8))]).then(|| u64::from_le_bytes(value))
-}
-
-/// A queue's type, for logs (0 graphics, 2 compute, 3 copy). Titles do not
-/// release queues that hold work.
-#[cfg(windows)]
-fn kind(queue: usize) -> u32 {
-    self::queue(queue as This).kind
-}
-
-/// What queues did with held work since the last presented frame.
-#[cfg(windows)]
-#[derive(Default)]
-struct Account {
-    submissions: u32,
-    pieces: u32,
-    segments: u32,
-    /// Segments that waited: queue type, how long, what ran them.
-    released: Vec<(u32, std::time::Duration, Why)>,
-    unknown: u32,
-    forced: u32,
-    mappings: u32,
-    /// Time in the pump outside host submissions.
-    pump: std::time::Duration,
-}
-
-#[cfg(windows)]
-fn account() -> std::sync::MutexGuard<'static, Account> {
-    static ACCOUNT: std::sync::OnceLock<std::sync::Mutex<Account>> = std::sync::OnceLock::new();
-    ACCOUNT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The frame line of held work: what waited, how long and what released it,
-/// and what is still held at the present, with the waits that do not hold.
-#[cfg(windows)]
-fn account_frame(frame: u64) {
-    let (cuts, early) = crate::list::take_cuts();
-    let (fence_waits, fence_waited) = crate::fence::take_waited();
-    let a = std::mem::take(&mut *account());
-    let blocked = held().blocked(&read_value);
-    if a.released.is_empty() && blocked.is_empty() && a.forced == 0 && a.unknown == 0 && a.mappings == 0 {
-        return;
-    }
-    let longest = a.released.iter().map(|r| r.1).max().unwrap_or_default();
-    let mut by = [0u32; 6];
-    for r in &a.released {
-        by[r.2 as usize] += 1;
-    }
-    tracing::info!(
-        frame,
-        submissions = a.submissions,
-        pieces = a.pieces,
-        segments = a.segments,
-        cuts,
-        early_resets = early,
-        waited = a.released.len(),
-        longest_ms = longest.as_secs_f64() * 1e3,
-        pump_ms = a.pump.as_secs_f64() * 1e3,
-        fence_waits,
-        fence_wait_ms = fence_waited.as_secs_f64() * 1e3,
-        "held work this frame (submissions; host submissions, segments; lists cut at waits; lists reset or released \
-         while held, each keeping its own host list; segments that waited, released by \
-         submission/signal/wait/fence/present/timer {by:?}; time in the pump outside host submissions; events the          title waited on for fence values and their summed waits); held at the present: {}",
-        blocked.len()
-    );
-    tracing::debug!(
-        frame,
-        "held work released this frame (queue type, ms, by): {:?}",
-        a.released.iter().map(|(k, d, w)| (k, d.as_secs_f64() * 1e3, w)).collect::<Vec<_>>()
-    );
-    for (queue, items, waited, unmet) in &blocked {
-        let level_warn = blocked.len() > 1;
-        let unmet: Vec<String> = unmet
-            .iter()
-            .map(|w| format!("{:#x} cmp {} {:#x} (is {:?})", w.address, w.comparison, w.reference, read_value(w.address, w.bytes)))
-            .collect();
-        if level_warn {
-            tracing::warn!(frame, queue = kind(*queue), items, waited_ms = waited.as_millis(), ?unmet, "two or more queues hold work at the present");
-        } else {
-            tracing::info!(frame, queue = kind(*queue), items, waited_ms = waited.as_millis(), ?unmet, "a queue holds work at the present");
-        }
-    }
-    if a.forced > 0 || a.unknown > 0 || a.mappings > 0 {
-        tracing::warn!(
-            frame,
-            forced = a.forced,
-            unknown = a.unknown,
-            mappings = a.mappings,
-            "held work: run without its waits (valve), waits with an unknown comparison (taken as holding), \
-             page mappings done ahead of held work"
-        );
-    }
-}
 
 /// The start of a present plane: frame token, then the plane's resources.
 #[repr(C)]
@@ -411,22 +211,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    #[cfg(windows)]
-    {
-        let mut held = held();
-        if held.holds_work(this as usize) {
-            crate::fence::keep(fence);
-            held.push(this as usize, Item::Signal(fence as usize, value));
-        } else {
-            crate::fence::set(fence, value);
-        }
-        // Another queue may wait for this fence.
-        pump(&mut held, Why::Signal);
-    }
     #[cfg(target_os = "macos")]
     // The GPU signals it after the queue's work; the title's copy of the value follows.
     crate::native::glue::queue_signal(this, fence, value);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = this;
         crate::fence::set(fence, value);
@@ -441,15 +229,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    #[cfg(windows)]
-    if crate::host::host().is_some() && crate::fence::value(fence) < value {
-        let mut held = held();
-        held.push(this as usize, Item::FenceWait(fence as usize, value));
-        pump(&mut held, Why::Wait);
-    }
     #[cfg(target_os = "macos")]
     crate::native::glue::queue_wait(this, fence, value);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     let _ = (this, value);
     S_OK
 }
@@ -514,17 +296,10 @@ impl Written {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn presented() -> u64 {
-    FRAMES.load(Ordering::Relaxed)
-}
-
 /// Bytes of this process's memory, false if they cannot be read.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn read_bytes(at: usize, out: &mut [u8]) -> bool {
-    #[cfg(windows)]
-    return crate::host::read_into(at as *const u8, out);
-    #[cfg(not(windows))]
-    return crate::native::safe_read(at as *const u8, out);
+    crate::native::safe_read(at as *const u8, out)
 }
 
 /// The planes to show on the native host, bottom first: the one `BAREMETAL_PRESENT_PLANE` names, or
@@ -544,7 +319,7 @@ fn planes_shown(want: Option<usize>, planes: usize) -> Vec<usize> {
 /// found by their stride: the first offset past the first plane where the
 /// same frame token is followed by a count of 1 to 16 and a list whose
 /// first entry is one of our resources. All reads there are checked.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
     let read_u64 = |at: usize| {
         let mut b = [0u8; 8];
@@ -585,72 +360,9 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
     all
 }
 
-/// Logs what the title presents whenever it changes: each plane's
-/// resources as (width, height, host format) (#15: the first plane held a
-/// black 1920x1080 texture while a larger render target held the picture).
-#[cfg(windows)]
-fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
-    use std::sync::Mutex;
-    /// A resource's width, height and host format.
-    type Shown = (u64, u32, i32);
-    static LAST: Mutex<Option<(u32, Vec<Vec<Shown>>)>> = Mutex::new(None);
-    let sizes: Vec<Vec<Shown>> = found
-        .iter()
-        .map(|plane| {
-            plane
-                .iter()
-                .map(|&r| {
-                    crate::resource::host_resource(r).map_or((0, 0, -1), |t| {
-                        // SAFETY: a live resource.
-                        let d = unsafe { t.GetDesc() };
-                        (d.Width, d.Height, d.Format.0)
-                    })
-                })
-                .collect()
-        })
-        .collect();
-    let now = Some((planes, sizes));
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != now {
-        let (planes, sizes) = now.as_ref().expect("just set");
-        tracing::info!(
-            frame,
-            planes,
-            found = sizes.len(),
-            shown,
-            resources = ?sizes,
-            "presented planes: each plane's resources as (width, height, format); the first resource of plane `shown` is shown"
-        );
-        *last = now;
-    }
-}
-
-/// The plane whose first resource is shown: `BAREMETAL_PRESENT_PLANE=<n>`
-/// (counted from 0) when that plane was found, else the plane whose first
-/// resource has the most pixels (#15: on Series S plane 0 is a 1920x1080
-/// overlay and plane 1 the 3840x2160 picture). Ties keep the earlier plane.
-#[cfg(windows)]
-fn shown_plane(found: &[Vec<This>]) -> usize {
-    static PLANE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let want = *PLANE.get_or_init(|| {
-        std::env::var("BAREMETAL_PRESENT_PLANE").ok().and_then(|v| v.parse().ok())
-    });
-    let areas: Vec<u64> = found
-        .iter()
-        .map(|plane| {
-            plane.first().and_then(|&r| crate::resource::host_resource(r)).map_or(0, |t| {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
-                d.Width * u64::from(d.Height)
-            })
-        })
-        .collect();
-    pick_plane(want, &areas)
-}
-
 /// The plane to show given an override and each plane's first resource
 /// area (0 when unknown): the override when in range, else the largest.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn pick_plane(want: Option<usize>, areas: &[u64]) -> usize {
     if let Some(w) = want
         && w < areas.len()
@@ -687,24 +399,12 @@ extern "system" fn present(
     #[cfg(target_os = "macos")]
     if frame % 64 == 0 {
         crate::native::glue::log_draw_counts(frame);
+        crate::native::dropped_work::log(frame);
     }
-    #[cfg(windows)]
-    account_frame(frame);
     #[cfg(feature = "diagnostics")]
     crate::frame::presented();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
-        #[cfg(windows)]
-        let (drawn, dispatched) = {
-            static DRAWN: AtomicU64 = AtomicU64::new(0);
-            static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-            let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
-            (
-                since(&DRAWN, crate::draw::drawn()),
-                since(&DISPATCHED, crate::draw::dispatched()),
-            )
-        };
-        #[cfg(not(windows))]
         let (drawn, dispatched) = (0, 0);
         tracing::info!(
             frame,
@@ -714,100 +414,21 @@ extern "system" fn present(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
-        #[cfg(windows)]
-        if frame >= 256 {
-            let (hits, misses) = crate::shader_cache::counts();
-            tracing::info!(hits, misses, "shaders from the cache and translated so far");
-        }
-    }
-    #[cfg(all(windows, feature = "diagnostics"))]
-    {
-        crate::capture::presented(frame);
-        if crate::capture::listed(frame) || crate::capture::has_targets() {
-            crate::capture::dump_targets(frame);
-        }
-    }
-    #[cfg(windows)]
-    let found = plane_resources(planes, plane_parameters);
-    #[cfg(windows)]
-    let shown = shown_plane(&found);
-    #[cfg(windows)]
-    log_planes(frame, planes, &found, shown);
-    #[cfg(windows)]
-    if let Some(&resource) = found.get(shown).and_then(|p| p.first())
-        && let Some(texture) = crate::resource::host_resource(resource)
-        && let Some(host) = crate::host::host()
-    {
-        const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        // The other plane's first resource, blended over the picture when
-        // `BAREMETAL_PRESENT_COMPOSITE=1` (#15: a 1080p overlay on Series S).
-        let other = (found.len() == 2)
-            .then(|| found[1 - shown].first().copied())
-            .flatten()
-            .filter(|&o| o != resource && crate::composite::wanted())
-            .and_then(|o| Some((o, crate::resource::host_resource(o)?)));
-        let overlay_state = other.as_ref().map(|(o, _)| {
-            crate::resource::host_transition(*o, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before)
-        });
-        let overlay = other.as_ref().zip(overlay_state).map(|((_, t), s)| (t, s));
-        let shown = host.present(&texture, state, overlay, frame);
-        if let Some(((o, _), s)) = other.as_ref().zip(overlay_state) {
-            crate::resource::host_transition(*o, s);
-        }
-        crate::resource::host_transition(resource, state);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, state, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
     }
     // The native display path scales the picture and UI planes into the app's layer.
     #[cfg(target_os = "macos")]
     {
         baremetal_platform::thread::promote_frame_thread();
         let found = plane_resources(planes, plane_parameters);
-        let want = std::env::var("BAREMETAL_PRESENT_PLANE").ok().and_then(|v| v.parse().ok());
+        static WANT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let want = *WANT.get_or_init(|| baremetal_core::switches::PRESENT_PLANE.var().ok().and_then(|v| v.parse().ok()));
         let shown: Vec<This> =
             planes_shown(want, found.len()).into_iter().filter_map(|i| found[i].first().copied()).collect();
         crate::native::glue::present(this, &shown);
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     let _ = (planes, plane_parameters);
     S_OK
-}
-/// Diagnostics: logs a presented frame that is black after one that was
-/// not, with what was presented and how many draws ran since.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
-    static LAST: std::sync::Mutex<(bool, u64, u64)> = std::sync::Mutex::new((false, 0, 0));
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let drawn = crate::draw::drawn();
-    let black = shown.unwrap_or(false);
-    let draws = crate::draw::take_frame();
-    if black && !last.0 {
-        last.2 += 1;
-        tracing::warn!(
-            frame,
-            resource = ?resource,
-            state = format_args!("{state:#x}"),
-            draws = drawn - last.1,
-            copied = shown.is_some(),
-            black_frames = last.2,
-            levels = ?crate::capture::recent_levels(),
-            "a black frame after a frame that was not"
-        );
-        for d in draws {
-            tracing::warn!("black frame {frame}: {d}");
-        }
-        AFTER.store(frame + 6, Ordering::Relaxed);
-    }
-    // Six frames on: the levels around it (a fade or a single drop).
-    static AFTER: AtomicU64 = AtomicU64::new(0);
-    if AFTER.load(Ordering::Relaxed) == frame {
-        tracing::warn!(frame, levels = ?crate::capture::recent_levels(), "levels after the black frame");
-    }
-    *last = (black, drawn, last.2);
 }
 
 /// A run of destination pages: how they are mapped (0 pool pages from
@@ -853,11 +474,6 @@ extern "system" fn copy_page_mappings(
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
-    #[cfg(windows)]
-    if held().holds_work(this as usize) {
-        account().mappings += 1;
-    }
-    #[cfg(not(windows))]
     let _ = this;
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
@@ -984,41 +600,6 @@ mod tests {
         assert!(planes_shown(None, 0).is_empty());
     }
 
-    /// Two planes 64 bytes apart (as a longer plane description would
-    /// place them), each listing one of our textures, are both found; a
-    /// list naming something else is not taken for a plane. This reads
-    /// title memory through the host, so it runs where a host exists.
-    #[cfg(windows)]
-    #[test]
-    fn planes_after_the_first_are_found_by_their_stride() {
-        let texture = || {
-            let layout = std::alloc::Layout::from_size_align(1 << 16, 1 << 16).unwrap();
-            // SAFETY: a non-zero size; leaked, as title memory outlives a test.
-            let address = unsafe { std::alloc::alloc_zeroed(layout) } as u64;
-            let words: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0x105, 0, 0];
-            let iid = guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
-            let mut out = std::ptr::null();
-            let made = crate::resource::create_at_address(std::ptr::null(), address, words.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut out);
-            assert_eq!(made, S_OK);
-            out
-        };
-        let (a, b) = (texture(), texture());
-        let (list_a, list_b) = (Box::new([a]), Box::new([b]));
-        let mut planes = [0u64; 16];
-        planes[0] = 7;
-        planes[1] = 1;
-        planes[2] = list_a.as_ptr() as u64;
-        planes[8] = 7;
-        planes[9] = 1;
-        planes[10] = list_b.as_ptr() as u64;
-        let found = plane_resources(2, planes.as_ptr().cast());
-        assert_eq!(found, vec![vec![a], vec![b]]);
-        // The second plane names a list of something that is not ours.
-        let bogus = Box::new([planes.as_ptr() as This]);
-        planes[10] = bogus.as_ptr() as u64;
-        assert_eq!(plane_resources(2, planes.as_ptr().cast()), vec![vec![a]]);
-    }
-
     /// Queue methods are traced and profiled as `queue!<slot>`, apart from the device's.
     #[test]
     fn queue_tables_are_named_queue() {
@@ -1032,8 +613,8 @@ mod tests {
     /// Another test may switch layouts while this one runs, so the queue's
     /// own table decides.
     fn signal_slot(q: This) -> usize {
-        // SAFETY: one of our queues; its first field is the table.
-        let table = unsafe { *q.cast::<*const *const ()>() };
+        // SAFETY: one of our queues.
+        let table = unsafe { (*q).functions() };
         if table == NEWER_FUNCTIONS.f.as_ptr() {
             0x80
         } else {

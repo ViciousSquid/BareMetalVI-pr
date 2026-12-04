@@ -186,8 +186,8 @@ For this workspace's native mesh tests, the unpacked MSC 4.0 beta 3 library is u
 export BAREMETAL_MSC_DYLIB=<folder>/MetalShaderConverter.pkg/Payload/usr/local/lib/libmetalirconverter.dylib
 ```
 
-Use it for both `--target aarch64-apple-darwin` and `--target x86_64-apple-darwin`.
-See [native mesh diagnostics](native-host.md#native-mesh-pipelines-known-containers-raw-0x1c8-layout-still-open) for the execution,
+Use it for the native arm64 tests.
+See [native mesh diagnostics](native-host-gpu.md#native-mesh-pipelines-known-containers-raw-0x1c8-layout-still-open) for the execution,
 rasterization, culling and amplification tests. Fixture compilation still uses the
 separate `BAREMETAL_DXC_DYLIB`; running committed fixtures does not require DXC.
 
@@ -279,7 +279,7 @@ Failures:
   at 34 816 to 38 400 bytes (vertex plus primitive output memory of the shader's declared maxima).
   Needs the translator to declare tighter output maxima, or a split.
   (Done for mesh programs linked to their pixel programs: outputs reordered, then drawn in four
-  passes; `docs/native-host.md`, "Mesh programs over Metal's output limit".)
+  passes; [Mesh programs over Metal's output limit](native-host-gpu.md#mesh-programs-over-metals-output-limit).)
 - Nothing else failed: no `UnsupportedInstruction`, `CompilationError`, root-signature or link errors.
 
 How pipelines were built (a harness, not the real render path, so the pixel and vertex numbers say "Metal
@@ -442,8 +442,17 @@ written).
 That keeps all of title memory (about 6.7 GB on a Series S profile) resident for the whole process:
 on an M3 Pro with 18 GB, command buffers began to time out after the world load
 (`kIOGPUCommandBufferCallbackErrorTimeout`, and `...OutOfMemory` with the host's texture copies). So
-by default pool buffers are still named by the encoders that use them (`Dispatch::resources`, a
+below 48 GiB pool buffers are still named by the encoders that use them (`Dispatch::resources`, a
 handful per pass).
+
+From 48 GiB the queue set is the default (#530). Named per encoder, the pool's no-copy buffers can be
+trimmed by the system (around the world's first scene change) and are then wired again for every
+command buffer: on a 48 GB M5 Pro, 8 of 17 default runs stayed in that slow mode (a 70pct world at
+360-540 ms a frame instead of about 270, Metal's kernel time 280-780 ms above GPU time), against 0 of 7
+with the pool set, at the same GPU memory in use. `BAREMETAL_TRACE_FRAME_TIME=1` shows it as `kernel`
+far above `gpu`. Guess: 32 to 47 GiB Macs keep the encoders' naming (a 32 GB Mac ran the world slower
+with the set, #530). `BAREMETAL_METAL_RESIDENCY_SETS=heap` goes back to the previous default on any
+Mac. Full diagnosis on #530.
 
 With a heap's set, Metal's hazard tracking no longer sees what a pass reaches through the heap, so the
 host orders the queue's work itself (the queue event and the fence under **Residency** below).

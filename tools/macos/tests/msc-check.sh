@@ -55,4 +55,10 @@ else
     *) echo "FAIL: unclear message: $out" >&2; exit 1 ;;
   esac
 fi
+# prereqs.sh: a converter without the 3.0 export is not current (native-setup.sh warns on it).
+printf '#!/bin/sh\necho "${FAKE_NM}"\n' > "$root/bin/nm"; chmod +x "$root/bin/nm"
+. "$(dirname "$0")/../prereqs.sh"
+MSC="$root/msc.dylib"
+FAKE_NM="T _IRCompilerCreate" msc_is_current && { echo "FAIL: old converter accepted" >&2; exit 1; }
+FAKE_NM="T _IRCompilerSetFunctionConstantResourceSpace" msc_is_current || { echo "FAIL: 3.0 converter refused" >&2; exit 1; }
 echo "test-native converter check: ok"

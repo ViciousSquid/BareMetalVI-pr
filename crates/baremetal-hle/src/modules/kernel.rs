@@ -167,7 +167,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        return host::get_proc_address(module, name);
     };
     // Values below 0x10000 are ordinals (stored as `"#<n>"`, e.g. `gameinput.dll` `#1`).
     let lookup = if (name as usize) < 0x1_0000 {
@@ -193,26 +193,6 @@ fn title_callable(address: usize) -> *mut c_void {
     #[cfg(target_os = "macos")]
     let address = crate::host_posix::fake_dll::bridged(address).unwrap_or(0);
     address as *mut c_void
-}
-
-/// What a host module's `name` (or ordinal) is bound to at import binding
-/// when we override it: a title that looks a function up by name must not
-/// get past our overrides (the network guard, path rewriting).
-fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    // Host modules are fake handles without a file on the native host.
-    if !cfg!(windows) || module.is_null() || runtime::image_path(module as usize).is_some() {
-        return None;
-    }
-    let symbol = if (name as usize) < 0x1_0000 {
-        format!("#{}", name as usize)
-    } else {
-        narrow(name)
-    };
-    let mut path = [0u16; 260];
-    let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
-    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
-    let file = path.rsplit('\\').next()?;
-    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
 }
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
@@ -419,11 +399,6 @@ pub(crate) fn module() -> HleModule {
     };
     // On macOS the host's own versions (`host_posix`) are the real ones: the
     // exception dispatcher and Mach thread control live there.
-    #[cfg(windows)]
-    module.exports.extend([
-        hle_export!(SetUnhandledExceptionFilter),
-        hle_export!(SuspendThread),
-    ]);
     module
 }
 
@@ -433,179 +408,6 @@ pub(crate) fn callers() -> String {
     host::callers()
 }
 
-#[cfg(windows)]
-mod host {
-    use std::ffi::c_void;
-
-    use windows_sys::Win32::Foundation::{FreeLibrary, SetLastError};
-    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-    use windows_sys::Win32::System::LibraryLoader::{
-        DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
-        GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
-    };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
-
-    use crate::modules::files::host;
-
-    unsafe extern "C" {
-        #[link_name = "exit"]
-        fn crt_exit(code: i32) -> !;
-        #[link_name = "abort"]
-        fn crt_abort() -> !;
-    }
-
-    // SAFETY (every function): forwarding the title's own arguments to the
-    // host API of the same name.
-
-    pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { GetModuleHandleW(name) }
-    }
-
-    pub(super) fn get_module_handle_a(name: *const u8) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { GetModuleHandleA(name) }
-    }
-
-    pub(super) fn get_module_file_name_w(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
-        // SAFETY: see above.
-        unsafe { GetModuleFileNameW(module, out, size) }
-    }
-
-    pub(super) fn get_module_file_name_a(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
-        // SAFETY: see above.
-        unsafe { GetModuleFileNameA(module, out, size) }
-    }
-
-    pub(super) fn format_title_path(path: &std::path::Path) -> String {
-        path.to_string_lossy().into_owned()
-    }
-
-    pub(super) fn set_last_error(code: u32) {
-        // SAFETY: see above.
-        unsafe { SetLastError(code) }
-    }
-
-    pub(super) fn load_library_ex_a(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { LoadLibraryExA(name, file, flags) }
-    }
-
-    pub(super) fn load_library_ex_w(
-        name: *const u16,
-        file: *mut c_void,
-        flags: u32,
-    ) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { LoadLibraryExW(name, file, flags) }
-    }
-
-    pub(super) fn get_proc_address(module: *mut c_void, name: *const u8) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { GetProcAddress(module, name) }.map_or(std::ptr::null_mut(), |f| f as *mut c_void)
-    }
-
-    pub(super) fn free_library(module: *mut c_void) -> i32 {
-        // SAFETY: see above.
-        unsafe { FreeLibrary(module) }
-    }
-
-    pub(super) fn disable_thread_library_calls(module: *mut c_void) -> i32 {
-        match baremetal_loader::disable_thread_calls(module as usize) {
-            Some(done) => i32::from(done),
-            // SAFETY: see above.
-            None => unsafe { DisableThreadLibraryCalls(module) },
-        }
-    }
-
-    pub(super) fn exit(code: i32) -> ! {
-        // SAFETY: see above.
-        unsafe { crt_exit(code) }
-    }
-
-    pub(super) fn abort() -> ! {
-        // SAFETY: see above.
-        unsafe { crt_abort() }
-    }
-
-    pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
-        // SAFETY: see above.
-        unsafe { TerminateProcess(process, code) }
-    }
-
-    pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
-        // SAFETY: our filter takes the exception pointers as an opaque pointer.
-        unsafe {
-            windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(
-                std::mem::transmute::<
-                    extern "system" fn(*const c_void) -> i32,
-                    windows_sys::Win32::System::Diagnostics::Debug::LPTOP_LEVEL_EXCEPTION_FILTER,
-                >(filter),
-            )
-        };
-    }
-
-    pub(super) fn report_unhandled(info: *const c_void) {
-        // SAFETY: the system's exception pointers, passed to the filter.
-        unsafe { baremetal_loader::report_unhandled(info.cast()) };
-    }
-
-    pub(super) fn note_title_output(line: &str) {
-        baremetal_loader::note_title_output(line);
-    }
-
-    /// Our caller's callers, as `module+rva`.
-    pub(super) fn callers() -> String {
-        let mut frames = [std::ptr::null_mut(); 12];
-        // SAFETY: fills at most `frames.len()` return addresses.
-        let n = unsafe {
-            RtlCaptureStackBackTrace(
-                2,
-                frames.len() as u32,
-                frames.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        };
-        let names: Vec<_> = frames[..usize::from(n)]
-            .iter()
-            .map(|&f| baremetal_loader::locate(f as usize))
-            .collect();
-        names.join(" < ")
-    }
-
-    /// The thread's start routine (`ThreadQuerySetWin32StartAddress`), 0
-    /// if unknown.
-    fn start_address(thread: *mut c_void) -> usize {
-        let mut start = 0usize;
-        host!("ntdll.dll", "NtQueryInformationThread": extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32)(
-            thread,
-            9,
-            (&raw mut start).cast(),
-            size_of::<usize>() as u32,
-            std::ptr::null_mut(),
-        );
-        start
-    }
-
-    pub(super) fn suspend_thread(thread: *mut c_void) -> u32 {
-        let start = start_address(thread);
-        if !baremetal_loader::in_title_image(start) {
-            static SPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = SPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::warn!(
-                    n,
-                    start = format_args!("{start:#x}"),
-                    "the title asked to suspend a thread it did not make; left running"
-                );
-            }
-            return 0;
-        }
-        host!("kernel32.dll", "SuspendThread": extern "system" fn(*mut c_void) -> u32)(thread)
-    }
-}
-
-#[cfg(not(windows))]
 mod host {
     use std::ffi::c_void;
 
@@ -777,9 +579,6 @@ mod host {
     pub(super) fn note_title_output(_: &str) {}
 
     pub(super) fn callers() -> String {
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-        return baremetal_loader::native::dump::caller_locations().join(" < ");
-        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
         String::new()
     }
 
@@ -791,30 +590,6 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A thread of ours (started outside any title image) is not stopped
-    /// when the title asks to suspend it.
-    #[test]
-    #[cfg(windows)]
-    fn threads_the_title_did_not_make_are_not_suspended() {
-        use std::os::windows::io::AsRawHandle;
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        static STOP: AtomicBool = AtomicBool::new(false);
-        let worker = std::thread::spawn(|| {
-            while !STOP.load(Ordering::Relaxed) {
-                COUNT.fetch_add(1, Ordering::Relaxed);
-                std::hint::spin_loop();
-            }
-        });
-        let handle = worker.as_raw_handle().cast();
-        assert_eq!(SuspendThread(handle), 0);
-        let before = COUNT.load(Ordering::Relaxed);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(COUNT.load(Ordering::Relaxed) > before, "it kept running");
-        STOP.store(true, Ordering::Relaxed);
-        worker.join().unwrap();
-    }
 
     #[test]
     // The title names its images with Windows paths.
@@ -836,122 +611,6 @@ mod tests {
         assert_eq!(&small, &[b'C', b':', b'\\', 0]);
     }
 
-    /// The host clears the last error when the name fits (titles tell a
-    /// truncated name from a whole one by it, also after a call that
-    /// filled the buffer exactly); a title image's name does the same.
-    #[cfg(windows)]
-    #[test]
-    fn a_module_name_that_fits_clears_the_last_error() {
-        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
-        // SAFETY: reads this thread's last error.
-        let last_error = || unsafe { GetLastError() };
-        // SAFETY: sets this thread's last error.
-        let stale = || unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
-        let (mut wide, mut narrow) = ([0u16; 512], [0u8; 512]);
-
-        // What the host does, for one of its own modules.
-        let kernel32 = host::get_module_handle_w(w("kernel32.dll").as_ptr());
-        stale();
-        assert_ne!(GetModuleFileNameW(kernel32, wide.as_mut_ptr(), 512), 0);
-        assert_eq!(last_error(), 0, "the host, wide");
-        stale();
-        assert_ne!(GetModuleFileNameA(kernel32, narrow.as_mut_ptr(), 512), 0);
-        assert_eq!(last_error(), 0, "the host, narrow");
-
-        let base = 0x7200_0000_0000;
-        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
-        let module = base as *mut c_void;
-        // Too small: the error says so, as before.
-        // SAFETY: this thread's last error.
-        unsafe { SetLastError(0) };
-        assert_eq!(GetModuleFileNameW(module, wide.as_mut_ptr(), 4), 4);
-        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
-        // Then with room, the way titles grow their buffer until it fits.
-        assert_eq!(GetModuleFileNameW(module, wide.as_mut_ptr(), 512), 17);
-        assert_eq!(last_error(), 0, "a title image, wide");
-        stale();
-        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 512), 17);
-        assert_eq!(last_error(), 0, "a title image, narrow");
-        // An exact fit is whole too (17 characters and the NUL).
-        stale();
-        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 18), 17);
-        assert_eq!(last_error(), 0);
-        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 17), 17);
-        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
-    }
-
-    fn w(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(Some(0)).collect()
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn host_lookups_by_name_get_our_overrides() {
-        let kernel32 = GetModuleHandleW(w("kernel32.dll").as_ptr());
-        assert!(!kernel32.is_null());
-        let ours = crate::registry::lookup("kernel32.dll", "CreateFileW").unwrap();
-        assert_eq!(
-            GetProcAddress(kernel32, c"CreateFileW".as_ptr().cast()) as usize,
-            ours
-        );
-        // A plain name stays the host's.
-        let host = host::get_proc_address(kernel32, c"GetTickCount".as_ptr().cast());
-        assert!(!host.is_null());
-        assert_eq!(
-            GetProcAddress(kernel32, c"GetTickCount".as_ptr().cast()),
-            host
-        );
-        // Host DLLs outside the host policy do not exist for the title.
-        assert!(LoadLibraryW(w("wininet.dll").as_ptr()).is_null());
-        assert!(LoadLibraryA(c"C:\\Windows\\System32\\urlmon".as_ptr().cast()).is_null());
-        assert!(GetModuleHandleW(w("WININET.DLL").as_ptr()).is_null());
-        assert_eq!(
-            // SAFETY: reads this thread's last error.
-            unsafe { windows_sys::Win32::Foundation::GetLastError() },
-            ERROR_MOD_NOT_FOUND
-        );
-        assert!(!LoadLibraryW(w("kernel32").as_ptr()).is_null());
-        // By ordinal too (ws2_32 #4 is `connect`).
-        let ws2 = LoadLibraryW(w("ws2_32.dll").as_ptr());
-        assert_eq!(
-            GetProcAddress(ws2, 4 as *const u8) as usize,
-            crate::registry::lookup("ws2_32.dll", "connect").unwrap()
-        );
-    }
-
-    #[test]
-    // The title names its images with Windows paths.
-    #[cfg(windows)]
-    fn title_dlls_and_pseudo_modules_are_found_by_name() {
-        let base = 0x7100_0000_0000usize;
-        runtime::set_image_path(base, std::path::Path::new(r"C:\title\Mapped.dll"));
-        runtime::set_title_dll_loader(Box::new(|file| match file {
-            "late.dll" => Ok(Some(0x7200_0000_0000)),
-            "broken.dll" => Err("bad image".into()),
-            _ => Ok(None),
-        }));
-        let mapped = base as *mut c_void;
-        assert_eq!(GetModuleHandleW(w("MAPPED").as_ptr()), mapped);
-        assert_eq!(GetModuleHandleA(c"sub\\mapped.dll".as_ptr().cast()), mapped);
-        assert_eq!(LoadLibraryW(w("mapped.dll").as_ptr()), mapped);
-        assert_eq!(FreeLibrary(mapped), 1, "title images stay loaded");
-
-        // Not mapped yet: `LoadLibrary` maps it, `GetModuleHandle` does not.
-        assert!(GetModuleHandleW(w("late.dll").as_ptr()).is_null());
-        assert_eq!(
-            LoadLibraryA(c"late".as_ptr().cast()) as usize,
-            0x7200_0000_0000
-        );
-        assert!(LoadLibraryA(c"broken.dll".as_ptr().cast()).is_null());
-        // As data it runs no code, so the host loads it (and finds nothing).
-        let data = LoadLibraryExW(w("late.dll").as_ptr(), std::ptr::null_mut(), 0x2);
-        assert_ne!(data as usize, 0x7200_0000_0000);
-
-        let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
-        assert!(!runtime.is_null());
-        assert_eq!(GetModuleHandleW(w("XGameRuntime.dll").as_ptr()), runtime);
-    }
-
     /// No buffer: nothing written, the error says it was too small.
     #[test]
     fn a_title_image_name_into_no_buffer() {
@@ -960,12 +619,6 @@ mod tests {
         let module = base as *mut c_void;
         assert_eq!(GetModuleFileNameW(module, std::ptr::null_mut(), 0), 0);
         assert_eq!(GetModuleFileNameA(module, std::ptr::null_mut(), 0), 0);
-        #[cfg(windows)]
-        {
-            // SAFETY: reads this thread's last error.
-            let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-            assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
-        }
     }
 
     #[test]
@@ -982,178 +635,4 @@ mod tests {
         assert!(GetProcAddress(gameinput, std::ptr::without_provenance(2)).is_null());
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    #[test]
-    fn native_module_paths_main_exports_dbghelp_and_callers() {
-        use baremetal_loader::native::{NativeImage, bridge};
-        use baremetal_pe::layout::dir;
-
-        let dir = tempfile::tempdir().unwrap();
-        let pkg = std::path::absolute(dir.path()).unwrap();
-        crate::host_posix::files::mount_at('W', &pkg);
-
-        // Build a minimal relocatable PE32+ executable exporting `D3D12SDKVersion` (ordinal 1)
-        // at RVA 0x1050 (`614u32`) and a tiny win64 function at RVA 0x1000 that calls its `rcx`
-        // callback through `sub rsp, 0x28; call rcx; add rsp, 0x28; ret` (with unwind info at 0x1100).
-        let mut pe = vec![0u8; 0x600];
-        let put16 = |d: &mut [u8], at: usize, v: u16| d[at..at + 2].copy_from_slice(&v.to_le_bytes());
-        let put32 = |d: &mut [u8], at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        let put64 = |d: &mut [u8], at: usize, v: u64| d[at..at + 8].copy_from_slice(&v.to_le_bytes());
-        pe[0..2].copy_from_slice(b"MZ");
-        put32(&mut pe, 0x3C, 0x40);
-        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
-        put16(&mut pe, 0x44, baremetal_pe::MACHINE_AMD64);
-        put16(&mut pe, 0x46, 1);
-        put16(&mut pe, 0x54, 240);
-        put16(&mut pe, 0x56, 0x0022); // executable (not DLL)
-        let opt = 0x58;
-        put16(&mut pe, opt, 0x20B);
-        put32(&mut pe, opt + 16, 0x1000);
-        put64(&mut pe, opt + 24, 0x1_4000_0000);
-        put32(&mut pe, opt + 32, 0x1000);
-        put32(&mut pe, opt + 36, 0x200);
-        put32(&mut pe, opt + 56, 0x2000);
-        put32(&mut pe, opt + 60, 0x200);
-        put32(&mut pe, opt + 108, 16);
-        put32(&mut pe, opt + 112, 0x1080); // IMAGE_DIRECTORY_ENTRY_EXPORT (0)
-        put32(&mut pe, opt + 112 + 4, 0x60);
-        put32(&mut pe, opt + 112 + dir::EXCEPTION * 8, 0x1100);
-        put32(&mut pe, opt + 112 + dir::EXCEPTION * 8 + 4, 12);
-        put32(&mut pe, opt + 112 + dir::BASERELOC * 8, 0x1140);
-        put32(&mut pe, opt + 112 + dir::BASERELOC * 8 + 4, 8);
-        let sec = opt + 240;
-        pe[sec..sec + 5].copy_from_slice(b".text");
-        put32(&mut pe, sec + 8, 0x400);
-        put32(&mut pe, sec + 12, 0x1000);
-        put32(&mut pe, sec + 16, 0x400);
-        put32(&mut pe, sec + 20, 0x200);
-        put32(&mut pe, sec + 36, 0x6000_0020); // READ | EXECUTE
-
-        // RVA 0x1000 (file 0x200): `sub rsp, 0x28; call rcx; add rsp, 0x28; ret`
-        pe[0x200..0x20B].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0xFF, 0xD1, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
-        put32(&mut pe, 0x250, 614); // D3D12SDKVersion at RVA 0x1050
-
-        // Export directory at RVA 0x1080 (file 0x280): 1 export `D3D12SDKVersion` -> RVA 0x1050.
-        put32(&mut pe, 0x28C, 0x10C0); // Name RVA
-        put32(&mut pe, 0x290, 1); // OrdinalBase = 1
-        put32(&mut pe, 0x294, 1); // NumberOfFunctions = 1
-        put32(&mut pe, 0x298, 1); // NumberOfNames = 1
-        put32(&mut pe, 0x29C, 0x10AC); // AddressOfFunctions
-        put32(&mut pe, 0x2A0, 0x10B0); // AddressOfNames
-        put32(&mut pe, 0x2A4, 0x10B4); // AddressOfNameOrdinals
-        put32(&mut pe, 0x2AC, 0x1050); // functions[0] = 0x1050
-        put32(&mut pe, 0x2B0, 0x10CA); // names[0] = "D3D12SDKVersion"
-        put16(&mut pe, 0x2B4, 0); // ordinals[0] = 0
-        pe[0x2C0..0x2C9].copy_from_slice(b"Game.exe\0");
-        pe[0x2CA..0x2DA].copy_from_slice(b"D3D12SDKVersion\0");
-
-        // RUNTIME_FUNCTION at RVA 0x1100 (file 0x300), UNWIND_INFO at RVA 0x1110 (file 0x310)
-        // for `sub rsp, 0x28` (UWOP_ALLOC_SMALL, info = 4 -> (4+1)*8 = 0x28).
-        put32(&mut pe, 0x300, 0x1000);
-        put32(&mut pe, 0x304, 0x100B);
-        put32(&mut pe, 0x308, 0x1110);
-        pe[0x310..0x316].copy_from_slice(&[0x01, 0x04, 0x01, 0x00, 0x04, 0x42]);
-        put32(&mut pe, 0x340, 0x1000);
-        put32(&mut pe, 0x344, 8);
-
-        let image = NativeImage::map(&pe, None).unwrap();
-        image.finalize().unwrap();
-        let prev_main = runtime::main_image();
-        runtime::set_main_image(image.base());
-        runtime::set_image_path(image.base(), &pkg.join("Game.exe"));
-
-        // 1. `GetModuleFileNameW(NULL)` / `GetModuleFileNameA(NULL)` translate through mounted `W:`.
-        let mut wbuf = [0u16; 64];
-        crate::host_posix::SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        let len = GetModuleFileNameW(std::ptr::null_mut(), wbuf.as_mut_ptr(), wbuf.len() as u32);
-        assert_eq!(String::from_utf16_lossy(&wbuf[..len as usize]), r"W:\Game.exe");
-        assert_eq!(crate::host_posix::GetLastError(), 0);
-        let mut abuf = [0u8; 64];
-        let len_a = GetModuleFileNameA(image.base() as *mut c_void, abuf.as_mut_ptr(), abuf.len() as u32);
-        assert_eq!(&abuf[..len_a as usize], br"W:\Game.exe");
-
-        // Invalid module handle sets ERROR_MOD_NOT_FOUND (126).
-        crate::host_posix::SetLastError(0);
-        assert_eq!(GetModuleFileNameW(0xDEAD as *mut c_void, wbuf.as_mut_ptr(), 64), 0);
-        assert_eq!(crate::host_posix::GetLastError(), ERROR_MOD_NOT_FOUND);
-
-        // 2. `GetProcAddress` resolves exports of the main executable (`NULL` or `GetModuleHandleW(NULL)`).
-        let sdk_ver = GetProcAddress(std::ptr::null_mut(), c"D3D12SDKVersion".as_ptr().cast());
-        assert_eq!(sdk_ver as usize, image.base() + 0x1050);
-        assert_eq!(unsafe { *(sdk_ver as *const u32) }, 614);
-        assert_eq!(
-            GetProcAddress(GetModuleHandleW(std::ptr::null()), std::ptr::without_provenance(1)),
-            sdk_ver
-        );
-        crate::host_posix::SetLastError(0);
-        assert!(GetProcAddress(std::ptr::null_mut(), c"NoSuchExport".as_ptr().cast()).is_null());
-        assert_eq!(crate::host_posix::GetLastError(), ERROR_PROC_NOT_FOUND);
-        crate::host_posix::SetLastError(0);
-        assert!(GetProcAddress(0xDEAD as *mut c_void, c"Anything".as_ptr().cast()).is_null());
-        assert_eq!(crate::host_posix::GetLastError(), ERROR_MOD_NOT_FOUND);
-
-        // 3. `dbghelp.dll!MiniDumpWriteDump` resolves without warning and writes a minidump to the
-        //    title's file (#10); an invalid handle fails with ERROR_INVALID_HANDLE (6).
-        let dbghelp = LoadLibraryW(w("dbghelp.dll").as_ptr());
-        assert!(!dbghelp.is_null());
-        let minidump = GetProcAddress(dbghelp, c"MiniDumpWriteDump".as_ptr().cast());
-        assert!(!minidump.is_null());
-        const GENERIC_WRITE: u32 = 0x4000_0000;
-        const CREATE_ALWAYS: u32 = 2;
-        let file = crate::host_posix::files::CreateFileW(
-            w(r"W:\crash.dmp").as_ptr(),
-            GENERIC_WRITE,
-            0,
-            std::ptr::null(),
-            CREATE_ALWAYS,
-            0,
-            std::ptr::null_mut(),
-        );
-        assert_ne!(file as isize, -1);
-        // MINIDUMP_EXCEPTION_INFORMATION (pack 4) -> EXCEPTION_POINTERS -> a record and a context.
-        let mut record = [0u8; 152];
-        record[..4].copy_from_slice(&0xC000_0005u32.to_le_bytes());
-        let context = [0x5Au8; 1232];
-        let pointers = [record.as_ptr() as u64, context.as_ptr() as u64];
-        let mut info = [0u8; 16];
-        info[..4].copy_from_slice(&7u32.to_le_bytes());
-        info[4..12].copy_from_slice(&(pointers.as_ptr() as u64).to_le_bytes());
-        // SAFETY: MiniDumpWriteDump's seven arguments; the pointers outlive the call.
-        let ret = unsafe { bridge::call_win64(minidump as usize, &[0, 0, file as u64, 0, info.as_ptr() as u64, 0, 0]) };
-        assert_eq!(ret as u32, 1);
-        assert_eq!(crate::host_posix::CloseHandle(file), 1);
-        let dump = std::fs::read(pkg.join("crash.dmp")).unwrap();
-        assert_eq!(&dump[..4], b"MDMP");
-        assert_eq!(u32::from_le_bytes(dump[8..12].try_into().unwrap()), 2, "system information and exception streams");
-        assert!(dump.windows(1232).any(|c| c == context), "the thread's context is in the dump");
-        crate::host_posix::SetLastError(0);
-        // SAFETY: as above, with no file.
-        let ret = unsafe { bridge::call_win64(minidump as usize, &[0, 0, 0xDEAD, 0, 0, 0, 0]) };
-        assert_eq!(ret as u32, 0);
-        assert_eq!(crate::host_posix::GetLastError(), 6);
-
-        // 4. `DisableThreadLibraryCalls` accepts fake DLLs and TLS-free images, rejects invalid handles.
-        assert_eq!(DisableThreadLibraryCalls(dbghelp), 1);
-        assert_eq!(DisableThreadLibraryCalls(image.base() as *mut c_void), 1);
-        crate::host_posix::SetLastError(0);
-        assert_eq!(DisableThreadLibraryCalls(0xDEAD as *mut c_void), 0);
-        assert_eq!(crate::host_posix::GetLastError(), 6);
-
-        // 5. `host::callers()` unwinds back to `image+0x1006` while inside a bridged host call.
-        static SEEN_CALLERS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-        extern "C" fn capture_callers() -> u64 {
-            *SEEN_CALLERS.lock().unwrap() = super::host::callers();
-            0x99
-        }
-        let stub = bridge::host_callbacks(&[(capture_callers as *const () as usize, false)]).unwrap()[0];
-        let r = unsafe { bridge::call_win64(image.base() + 0x1000, &[stub as u64]) };
-        assert_eq!(r, 0x99);
-        let chain = SEEN_CALLERS.lock().unwrap().clone();
-        assert!(chain.contains("image+0x1006"), "unexpected caller chain: {chain}");
-
-        runtime::forget_image(image.base());
-        runtime::set_main_image(prev_main.unwrap_or(0));
-        // SAFETY: no title code remains running in `image`.
-        unsafe { image.unmap() };
-    }
 }

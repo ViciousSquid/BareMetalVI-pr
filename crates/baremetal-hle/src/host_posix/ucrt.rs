@@ -187,8 +187,8 @@ macro_rules! exports {
     };
 }
 
-/// As [`exports!`], for `extern "efiapi"` functions: each is declared to the
-/// bridge when looked up.
+/// As [`exports!`], for `extern "efiapi"` functions (the runtime reads where their
+/// floats are from their signatures, `crate::abi`).
 macro_rules! exports64 {
     ($vis:vis fn $lookup:ident; $($name:ident),* $(,)?; $($alias:literal => $f:ident),* $(,)?) => {
         $vis fn $lookup(name: &str) -> Option<usize> {
@@ -197,7 +197,6 @@ macro_rules! exports64 {
                 $($alias => crate::fn_addr!($f),)*
                 _ => return None,
             };
-            crate::title::declare_win64(address);
             Some(address)
         }
     };

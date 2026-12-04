@@ -7,18 +7,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-MSC="${BAREMETAL_MSC_DYLIB:-/usr/local/lib/libmetalirconverter.dylib}"
-if [[ ! -f "$MSC" ]]; then
-  {
-    echo "fail: Metal Shader Converter not found at $MSC"
-    echo "      Download \"Metal shader converter\" from https://developer.apple.com/metal/shader-converter/"
-    echo "      and run its installer (free with an Apple ID), or point BAREMETAL_MSC_DYLIB at Apple's"
-    echo "      libmetalirconverter.dylib. A copy bundled with another tool is not a substitute (#379)."
-  } >&2
-  exit 1
-fi
+source tools/macos/prereqs.sh
+msc_require
 
-# The toolchain's own bin first: a Homebrew rustc earlier on PATH has no arm64 std.
-sysroot=$(rustup run 1.98.1 rustc --print sysroot)
-export PATH="$sysroot/bin:$PATH"
+# A Homebrew rustc earlier on PATH has no arm64 std.
+use_pinned_toolchain
 cargo test "$@"

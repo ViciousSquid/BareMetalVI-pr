@@ -31,22 +31,41 @@ pub(crate) fn pass_on() -> bool {
     PASS_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(target_os = "macos")]
+mod ab;
 pub mod addr;
 pub mod console_state;
+mod command_verify;
 pub(crate) mod content_hash;
 pub mod cpu_kind;
 pub mod cpu_watch;
 pub(crate) mod descriptor_trace;
+mod fast_trace;
 pub mod descriptors;
+pub(crate) mod dropped_work;
 pub mod freed;
 mod entries;
+pub(super) mod exposure;
 #[cfg(target_os = "macos")]
 pub(crate) mod ambient;
+#[cfg(target_os = "macos")]
+pub(crate) mod bvh_copy_trace;
+#[cfg(target_os = "macos")]
+mod dispatch_how;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;
+#[cfg(target_os = "macos")]
+mod present_dump;
+#[cfg(target_os = "macos")]
+mod metalfx;
+pub mod prep_error;
+#[cfg(target_os = "macos")]
+mod root_words;
 pub mod host;
+#[cfg(target_os = "macos")]
+pub(crate) use command_verify::PrepMode as GuestMode;
 #[cfg(target_os = "macos")]
 pub(crate) mod ic_trace;
 pub mod list;
@@ -58,12 +77,21 @@ pub use memory::set_pool_release_hook;
 pub mod offline;
 #[cfg(target_os = "macos")]
 mod pipeline_trace;
+mod prep_slot;
 pub mod shaders;
 pub mod silent;
 pub mod state;
 pub mod textures;
+#[cfg(target_os = "macos")]
+mod timer_wake;
+#[cfg(target_os = "macos")] // textures.rs only builds the write watch on macOS
+pub use textures::{note_texture_copy, note_texture_write};
 pub mod title;
 pub(crate) mod twin;
+#[cfg(target_os = "macos")]
+pub(crate) mod uav_clear;
+#[cfg(target_os = "macos")]
+mod uav_clear_regions;
 
 #[cfg(target_os = "macos")]
 pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;
@@ -74,10 +102,43 @@ pub use glue::{
     pool_observer, pools, prepare_compute, set_event_hook, set_layer, shader_stats,
 };
 
+/// Whether small reads of pool-backed title memory skip the kernel call
+/// (`BAREMETAL_PLAIN_READS`, off by default; [`memory::PoolTable::read_plain`]).
+#[cfg(target_os = "macos")]
+fn plain_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ab::Switch::PlainReads.enabled(*ON.get_or_init(|| baremetal_core::switches::PLAIN_READS.on()))
+}
+
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped
 /// memory: the kernel checks, nothing faults).
+///
+/// With `BAREMETAL_PLAIN_READS=1` a read of at most [`memory::PLAIN_READ_MAX`] bytes that one
+/// title pool shows is copied from the pool's own mapping instead (no kernel call; a
+/// `mach_vm_read_overwrite` of 256 bytes cost about 0.8 us against 0.08 us for the copy when
+/// measured). Texture probes and descriptor record loads make tens of thousands of these reads a
+/// frame. The frame-time line counts both kinds (`plain_reads`, `kernel_reads`).
 pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
     #[cfg(target_os = "macos")]
+    {
+        use baremetal_metal::frame_time::{Metric, count};
+        if plain_reads() && glue::pools().read_plain(at as usize, out) {
+            count(Metric::PlainReads, 1);
+            return true;
+        }
+        count(Metric::KernelReads, 1);
+        kernel_read(at, out)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (at, out);
+        false
+    }
+}
+
+/// [`safe_read`] by the kernel: `mach_vm_read_overwrite` checks the source range, nothing faults.
+#[cfg(target_os = "macos")]
+fn kernel_read(at: *const u8, out: &mut [u8]) -> bool {
     {
         unsafe extern "C" {
             static mach_task_self_: u32;
@@ -101,15 +162,6 @@ pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
             )
         };
         r == 0 && got == out.len() as u64
-    }
-    #[cfg(windows)]
-    {
-        crate::host::read_into(at, out)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (at, out);
-        false
     }
 }
 
@@ -163,3 +215,6 @@ mod tests;
 
 #[cfg(test)]
 mod vertex_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod refusal_tests;

@@ -19,14 +19,6 @@ find_rustup() {
   return 1
 }
 
-# The console model run-native.sh reports when --console is not given, from the
-# Mac's RAM in whole GiB. Series X declares 13.5 GiB of title memory: more than
-# Metal's working set on 16 GB Macs (#8), and it can still run out of GPU
-# memory at the world load on 24 GB (#79, #110). Series S declares 7.6 GiB.
-default_console() {
-  if (( $1 <= 24 )); then echo series-s; else echo series-x; fi
-}
-
 # Cargo resolves environment overrides and local/global build.target-dir config.
 # plutil is part of macOS and decodes JSON strings without losing path quoting.
 native_binary() {
@@ -46,11 +38,79 @@ native_binary() {
     echo "Cargo metadata did not provide an absolute target directory." >&2
     return 1
   fi
-  printf '%s/x86_64-apple-darwin/release/baremetal\n' "$target_dir"
+  printf '%s/release/baremetal\n' "$target_dir"
 }
 
 launcher_settings_dir() {
   printf '%s/Library/Application Support/BareMetalVI\n' "$HOME"
+}
+
+lift_root() {
+  printf '%s/Library/Application Support/BareMetalVI Launcher/lift\n' "$HOME"
+}
+
+# The switches lift_input bakes into the lifted title (apps/baremetal/examples/lift_input.rs:
+# the watchdog patch and resolution::apply_asked), with lift-all.sh's defaults. lift-all.sh
+# records them in <lift>/.settings; a run that asks for other values needs another lift.
+# Each value is written as the patch reads it (resolution.rs, switches/list.rs), so values that
+# patch the same bytes share a key: 1 and 1.0, upscaler 7, 9 and 9-check. Empty: not patched.
+lift_settings() {
+  local output scale upscaler watchdog=1
+  local ws='[[:space:]]*' float='^[+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$'
+  output=$(printf '%s' "${BAREMETAL_OUTPUT:-1280x720}" | tr -d '[:space:]' | tr X x)
+  case $output in 1920x1080|2560x1440|1280x720|1664x936|3840x2160) ;; *) output= ;; esac
+  scale=$(printf '%s' "${BAREMETAL_RENDER_SCALE:-}" | tr -d '[:space:]')
+  # The f32 the patch writes, in the 9 digits that name it.
+  if [[ $scale =~ $float ]]; then
+    scale=$(/usr/bin/perl -e '$s = unpack("f", pack("f", $ARGV[0])); printf("%.9g", $s) if $s >= 0.5 && $s <= 1' "$scale")
+  else
+    scale=
+  fi
+  upscaler=${BAREMETAL_UPSCALER:-6}
+  if [[ $upscaler =~ ^${ws}9(-check)?${ws}$ ]]; then
+    upscaler=7
+  elif [[ $upscaler =~ ^${ws}[+]?0*([67])${ws}$ ]]; then
+    upscaler=${BASH_REMATCH[1]}
+  else
+    upscaler=
+  fi
+  [[ ${BAREMETAL_NO_HANG_WATCHDOG-} != 0 ]] || watchdog=0
+  printf 'BAREMETAL_OUTPUT=%s\n' "$output"
+  printf 'BAREMETAL_RENDER_SCALE=%s\n' "$scale"
+  printf 'BAREMETAL_UPSCALER=%s\n' "$upscaler"
+  printf 'BAREMETAL_NO_HANG_WATCHDOG=%s\n' "$watchdog"
+}
+
+# run-native.sh's lift folder: keyed by the game build (the executable's SHA-256) and the
+# baked settings, never by checkout, so every checkout and worktree shares one lift.
+# The lift holds game-derived code, so it stays outside every repository.
+default_lift_dir() {
+  local build settings
+  build=$(/usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print substr($1, 1, 12)}') || return 1
+  settings=$(lift_settings | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1, 1, 8)}') || return 1
+  [[ -n "$build" && -n "$settings" ]] || return 1
+  printf '%s/%s-%s\n' "$(lift_root)" "$build" "$settings"
+}
+
+# The folder a checkout used before (and the launcher still keeps, BuildInfo.liftDirectory).
+checkout_lift_dir() {
+  printf '%s/%s\n' "$(lift_root)" "${1//\//_}"
+}
+
+valid_app_name() {
+  local LC_ALL=C
+  [[ -n "$1" && ${#1} -le 120 && "$1" != .* && "$1" != */* && "$1" != *:* &&
+     "$1" != *[[:cntrl:]]* && "$1" != [[:space:]]* && "$1" != *[[:space:]] ]]
+}
+
+launcher_app_name() {
+  local name file
+  file="$(launcher_settings_dir)/AppName"
+  if [[ -f "$file" ]] && name=$(cat "$file") && valid_app_name "$name"; then
+    printf '%s\n' "$name"
+  else
+    printf '%s\n' baremetal
+  fi
 }
 
 remember_game_path() {
@@ -106,7 +166,9 @@ stage_native_bundle() {
 # Prints the bundled executable path.
 stage_native_bundle_locked() {
   local bin="$1"
-  local bundle="$(dirname "$bin")/baremetal.app"
+  local name="${2-$(launcher_app_name)}"
+  valid_app_name "$name" || return 1
+  local bundle="$(dirname "$bin")/$name.app"
   local contents="$bundle/Contents"
   local macos="$contents/MacOS"
   local app_bin="$macos/baremetal"
@@ -117,6 +179,11 @@ stage_native_bundle_locked() {
   local src_hash
   src_hash=$(/usr/bin/shasum -a 256 "$bin" | /usr/bin/awk '{print $1}') || return 1
   local changed=0
+  if [[ -L "$bundle" ]] || { [[ "$name" != baremetal && -e "$bundle" ]] &&
+      [[ $(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$plist" 2>/dev/null) != dev.baremetal.native ]]; }; then
+    echo "An unrelated item already uses this app name: $bundle" >&2
+    return 1
+  fi
   mkdir -p "$macos" || return 1
   cat > "$plist.tmp" <<'PLIST' || return 1
 <?xml version="1.0" encoding="UTF-8"?>
@@ -150,6 +217,12 @@ stage_native_bundle_locked() {
 </dict>
 </plist>
 PLIST
+  if [[ "$name" != baremetal ]]; then
+    /usr/bin/plutil -replace CFBundleDisplayName -string "$name" "$plist.tmp" || return 1
+    if (( ${#name} <= 15 )); then
+      /usr/bin/plutil -replace CFBundleName -string "$name" "$plist.tmp" || return 1
+    fi
+  fi
   if [[ -n "$source_icon" && ! -f "$source_icon" ]]; then
     [[ -z "${BAREMETAL_APP_ICON+x}" ]] || echo "App icon not found: $source_icon" >&2
     source_icon=""
@@ -210,7 +283,7 @@ PLIST
       rm -f "$stamp"
       if [[ -n "$source_icon" ]]; then
         echo "Could not sign the bundle with its custom icon. Retrying with the default icon." >&2
-        BAREMETAL_APP_ICON= stage_native_bundle_locked "$bin"
+        BAREMETAL_APP_ICON= stage_native_bundle_locked "$bin" "$name"
         return $?
       fi
     fi

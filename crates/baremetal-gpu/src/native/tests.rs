@@ -22,6 +22,12 @@ mod barrier_fence_tests;
 mod bvh_tests;
 #[path = "cube_tests.rs"]
 mod cube_tests;
+#[path = "cvt_nan_tests.rs"]
+mod cvt_nan_tests;
+#[path = "f16_round_tests.rs"]
+mod f16_round_tests;
+#[path = "f16_fma_tests.rs"]
+mod f16_fma_tests;
 #[path = "half_load_tests.rs"]
 mod half_load_tests;
 #[path = "heap_tests.rs"]
@@ -38,6 +44,8 @@ mod nan_tests;
 mod rect_tests;
 #[path = "scaled_vertex_tests.rs"]
 mod scaled_vertex_tests;
+#[path = "production_tests.rs"]
+mod production_tests;
 #[path = "shader_tests.rs"]
 mod shader_tests;
 #[path = "split_wave_tests.rs"]
@@ -63,10 +71,10 @@ fn host() -> Option<Host> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return None;
     }
-    Some(Host::new(Metal::new().unwrap()))
+    Some(Host::new(Metal::for_shader_test()?))
 }
 
 #[test]
@@ -188,8 +196,7 @@ fn take_pool_id(id: usize) {
 
 impl Pool {
     fn new(h: &Host, pages: usize) -> Pool {
-        // Tests assume at least 16 KiB per page (e.g. offsets 16384, 32768); under x86_64
-        // Rosetta `page_size()` reports 4 KiB, so clamp the unit to at least 16 KiB.
+        // Tests assume at least 16 KiB per page (e.g. offsets 16384, 32768).
         let mem = Alias::new(pages * page_size().max(16384)).unwrap();
         let info = PoolInfo {
             id: 1,
@@ -243,7 +250,7 @@ unsafe extern "C" {
 /// Title pages made of pool pages in any order, mapped for real at a title address of this
 /// process (as the title maps its physical pages), and registered with the host's pool table.
 /// The range starts on a multiple of 64 KiB, as a title's reservations do (`VirtualAlloc`'s
-/// granularity in `baremetal-hle`): a plain `mach_vm_allocate` is aligned only to 4 KiB under
+/// granularity in `baremetal-hle`): a plain `mach_vm_allocate` was aligned only to 4 KiB under
 /// Rosetta, and the host's 16 KiB wraps (`alias_range`) of a range starting or ending off
 /// 16 KiB reach past its pages: a test then read the pool linearly in about half its runs (#148).
 struct TitlePages {
@@ -676,10 +683,10 @@ fn descriptor_table_buffers_decode_into_metal_heap() {
 
     let q = h.backend.create_queue().unwrap();
     let (a, b) = (
-        h.backend.create_fence(0).unwrap(),
+        Rc::new(h.backend.create_fence(0).unwrap()),
         h.backend.create_fence(0).unwrap(),
     );
-    h.execute(&q, &[&l], &[], &[(&a, 1)]).unwrap();
+    h.execute(&q, &[&l], &[], &[(&*a, 1)]).unwrap();
     h.execute(&q, &[&l2], &[(&a, 1)], &[(&b, 1)]).unwrap();
     assert!(h.backend.wait(&b, 1, 10_000));
     assert_eq!(
@@ -1904,7 +1911,7 @@ fn pool_buffers_are_resident_through_one_set_per_queue() {
         pool.write(src, &(0..N as u32).collect::<Vec<_>>());
         let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
         let qs: Vec<_> = (0..queues).map(|_| h.backend.create_queue().unwrap()).collect();
-        let f = h.backend.create_fence(0).unwrap();
+        let f = Rc::new(h.backend.create_fence(0).unwrap());
         let mut value = 0;
         for i in 0..submissions {
             let mut l = NativeList::default();
@@ -1914,7 +1921,7 @@ fn pool_buffers_are_resident_through_one_set_per_queue() {
             l.set_compute_root_view(2, pool.va(dst));
             l.dispatch((N / 64) as u32, 1, 1).unwrap();
             value += 1;
-            h.execute(&qs[i % queues], &[&l], &[(&f, value - 1)], &[(&f, value)]).unwrap();
+            h.execute(&qs[i % queues], &[&l], &[(&f, value - 1)], &[(&*f, value)]).unwrap();
         }
         assert!(h.backend.wait(&f, value, 10_000));
         let last = submissions as u32 + 1;

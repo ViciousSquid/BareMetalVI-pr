@@ -1,8 +1,23 @@
-// Optional AppKit overlay. All methods run on the window's main thread.
+// AppKit overlays. The window updates them on its main thread.
 #import <AppKit/AppKit.h>
+#import <IOKit/IOKitLib.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <mach/mach.h>
+#import <stdlib.h>
 #import <sys/resource.h>
 #import <sys/sysctl.h>
+
+static NSString *const HUDCompactPreference = @"StatsHUDCompact";
+
+void bm_prewarm_colors(NSAppearance *appearance, CALayer *track, CALayer *fill, CATextLayer *text) {
+    [appearance performAsCurrentDrawingAppearance:^{
+        CGColorRef foreground = NSColor.labelColor.CGColor;
+        text.foregroundColor = foreground;
+        fill.backgroundColor = foreground;
+        track.backgroundColor = NSColor.separatorColor.CGColor;
+    }];
+}
 
 static NSString *hardware(const char *key) {
     char value[256] = {0};
@@ -12,18 +27,7 @@ static NSString *hardware(const char *key) {
 }
 
 static NSString *architecture(void) {
-    int translated = 0;
-    size_t size = sizeof(translated);
-    if (sysctlbyname("sysctl.proc_translated", &translated, &size, NULL, 0) == 0) {
-        if (translated) return @"Rosetta 2 (x86_64)";
-    } else if (errno != ENOENT) {
-        return @"—";
-    }
-#if defined(__arm64__)
     return @"arm64";
-#else
-    return @"Native x86_64";
-#endif
 }
 
 static double cpuSeconds(void) {
@@ -39,6 +43,58 @@ static double footprint(void) {
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS ||
         count < TASK_VM_INFO_REV1_COUNT) return NAN;
     return info.phys_footprint / 1e9;
+}
+
+// Keep this layout in sync with HostStats in window.rs.
+typedef struct {
+    double footprintGB, gpuMemoryGB, cpuPercent, gpuPercent;
+} BMHostStats;
+
+static io_service_t gpuService;
+
+static void releaseGPUService(void) {
+    if (gpuService) {
+        IOObjectRelease(gpuService);
+        gpuService = IO_OBJECT_NULL;
+    }
+}
+
+static double gpuUtilization(id<MTLDevice> device) {
+    // Only the AppKit thread samples this cache, for the lifetime of the windowed run.
+    static uint64_t cachedRegistryID;
+    uint64_t registryID = device.registryID;
+    if (!registryID) return NAN;
+    if (registryID != cachedRegistryID) {
+        if (!cachedRegistryID) atexit(releaseGPUService);
+        releaseGPUService();
+        gpuService = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(registryID));
+        cachedRegistryID = registryID;
+    }
+    if (!gpuService) return NAN;
+    id stats = CFBridgingRelease(IORegistryEntryCreateCFProperty(gpuService, CFSTR("PerformanceStatistics"),
+                                                               kCFAllocatorDefault, 0));
+    if (![stats isKindOfClass:NSDictionary.class]) return NAN;
+    // The Apple GPU driver exposes device-wide utilization when this counter is available.
+    id value = stats[@"Device Utilization %"];
+    return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : NAN;
+}
+
+void bm_stats_sample_host(CAMetalLayer *layer, BMHostStats *stats) {
+    // One window, sampled on the AppKit thread by both the title bar and the HUD.
+    static double previousTime, previousCPU;
+    NSProcessInfo *process = NSProcessInfo.processInfo;
+    double now = process.systemUptime;
+    double cpu = cpuSeconds();
+    double capacity = (now - previousTime) * process.activeProcessorCount;
+    id<MTLDevice> device = layer.device;
+    *stats = (BMHostStats){
+        .footprintGB = footprint(),
+        .gpuMemoryGB = device ? device.currentAllocatedSize / 1e9 : NAN,
+        .cpuPercent = previousTime > 0 && capacity > 0 ? 100 * (cpu - previousCPU) / capacity : NAN,
+        .gpuPercent = gpuUtilization(device),
+    };
+    previousTime = now;
+    previousCPU = cpu;
 }
 
 static NSColor *rgb(unsigned hex, CGFloat alpha) {
@@ -94,10 +150,10 @@ typedef enum {
     NSAttributedString *_frames, *_cpu, *_ram, *_cpuLabel, *_ramLabel;
     NSArray<NSLayoutConstraint *> *_positionConstraints;
     BMHUDPosition _position;
-    double _fps, _load, _used, _total, _previousTime, _previousCPU;
+    double _fps, _load, _used, _total;
     BOOL _compact, _minimal;
 }
-- (void)sample:(double)fps;
+- (void)sample:(double)fps host:(const BMHostStats *)host;
 - (void)setMinimal:(BOOL)minimal;
 - (void)setPosition:(BMHUDPosition)position;
 @end
@@ -111,6 +167,7 @@ typedef enum {
 }
 - (instancetype)initWithFrame:(NSRect)rect {
     if (!(self = [super initWithFrame:rect])) return nil;
+    _compact = [NSUserDefaults.standardUserDefaults boolForKey:HUDCompactPreference];
     NSProcessInfo *process = NSProcessInfo.processInfo;
     NSOperatingSystemVersion os = process.operatingSystemVersion;
     NSString *machine = [NSString stringWithFormat:@"%@ · %@ · macOS %ld.%ld.%ld",
@@ -120,8 +177,6 @@ typedef enum {
     _runtime = label([@"Native host · " stringByAppendingString:architecture()], 13, rgb(0xf0e7f2,1), NO);
     _accent = [[NSGradient alloc] initWithColors:@[rgb(0x77ffe2,1),rgb(0xffa3ae,1),rgb(0xffcc9a,1)]];
     _total = process.physicalMemory / 1e9;
-    _previousTime = process.systemUptime;
-    _previousCPU = cpuSeconds();
     _load = NAN;
     [self setFrameRate:NAN];
     _used = footprint();
@@ -140,6 +195,7 @@ typedef enum {
 }
 - (void)toggle:(id)sender {
     _compact = !_compact;
+    [NSUserDefaults.standardUserDefaults setBool:_compact forKey:HUDCompactPreference];
     [self refresh];
 }
 - (void)setMinimal:(BOOL)minimal {
@@ -166,20 +222,14 @@ typedef enum {
     [NSLayoutConstraint activateConstraints:_positionConstraints];
 }
 
-- (void)sample:(double)fps {
-    NSProcessInfo *process = NSProcessInfo.processInfo;
-    double now = process.systemUptime;
+- (void)sample:(double)fps host:(const BMHostStats *)host {
     BOOL framesChanged = [self setFrameRate:fps];
-    if (now - _previousTime < 1.0) {
+    if (!host) {
         if (framesChanged) self.needsDisplay = YES;
         return;
     }
-    double cpu = cpuSeconds();
-    double capacity = (now - _previousTime) * process.activeProcessorCount;
-    _load = capacity > 0 ? 100 * (cpu - _previousCPU) / capacity : NAN;
-    _previousTime = now;
-    _previousCPU = cpu;
-    _used = footprint();
+    _load = host->cpuPercent;
+    _used = host->footprintGB;
     [self refresh];
 }
 - (BOOL)setFrameRate:(double)fps {
@@ -274,8 +324,8 @@ void *bm_stats_attach(NSWindow *window) {
     return (__bridge void *)hud;
 }
 
-void bm_stats_update(void *hud, double fps) {
-    [(__bridge BMStatsHUD *)hud sample:fps];
+void bm_stats_update(void *hud, double fps, const BMHostStats *host) {
+    [(__bridge BMStatsHUD *)hud sample:fps host:host];
 }
 
 void bm_stats_set_minimal(void *hud, int minimal) {
@@ -284,4 +334,50 @@ void bm_stats_set_minimal(void *hud, int minimal) {
 
 void bm_stats_set_position(void *hud, int position) {
     [(__bridge BMStatsHUD *)hud setPosition:position];
+}
+
+@interface BMFrameTimeHUD : NSVisualEffectView
+@property(nonatomic, strong) NSTextField *readout;
+@end
+
+@implementation BMFrameTimeHUD
+- (NSView *)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+@end
+
+void bm_frame_time_update(BMFrameTimeHUD *overlay, double average, double worst) {
+    overlay.readout.stringValue = [NSString stringWithFormat:@"Frame time   %@ ms avg  /  %@ ms worst",
+        number(average, 1), number(worst, 1)];
+}
+
+void *bm_frame_time_attach(NSWindow *window) {
+    NSView *content = window.contentView;
+    BMFrameTimeHUD *overlay = [BMFrameTimeHUD new];
+    overlay.material = NSVisualEffectMaterialHUDWindow;
+    overlay.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    overlay.state = NSVisualEffectStateActive;
+    overlay.wantsLayer = YES;
+    overlay.layer.cornerRadius = 8;
+    overlay.layer.masksToBounds = YES;
+    overlay.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSTextField *readout = [NSTextField labelWithString:@""];
+    readout.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
+    readout.textColor = NSColor.labelColor;
+    readout.translatesAutoresizingMaskIntoConstraints = NO;
+    overlay.readout = readout;
+    bm_frame_time_update(overlay, NAN, NAN);
+    [overlay addSubview:readout];
+    [content addSubview:overlay];
+    [NSLayoutConstraint activateConstraints:@[
+        [overlay.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        [overlay.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
+        [readout.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:12],
+        [readout.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-12],
+        [readout.topAnchor constraintEqualToAnchor:overlay.topAnchor constant:8],
+        [readout.bottomAnchor constraintEqualToAnchor:overlay.bottomAnchor constant:-8],
+    ]];
+    return (__bridge void *)overlay;
 }

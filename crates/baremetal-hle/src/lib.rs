@@ -19,12 +19,13 @@ mod host_posix;
 pub mod modules;
 pub(crate) mod title;
 /// The arm64 host's side: threads, imports, objects and callbacks for recompiled title code.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub use title::arm64;
 /// What the native macOS run path needs of the POSIX host: the drive table.
 #[cfg(target_os = "macos")]
 pub mod posix {
     pub use crate::host_posix::files::{mount, mount_at};
+    pub use crate::host_posix::set_windowed_mute;
     pub use crate::host_posix::ucrt::set_command_line;
 
     /// Signals a title event handle (what a fence completion does for `SetEventOnCompletion`).
@@ -113,34 +114,6 @@ mod tests {
         assert_eq!(
             r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("Sleep")),
             None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn shared_api_sets_pass_through_to_host() {
-        let r = HleResolver::default();
-        assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
-            Some(Provenance::Host)
-        );
-        // Console-only DLLs never pass through.
-        assert_eq!(
-            r.classify("xmem.dll", &name("XMemSetAllocationHooks")),
-            None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn overrides_win_over_host() {
-        let r = HleResolver::default();
-        assert_eq!(
-            r.classify(
-                "api-ms-win-core-libraryloader-l1-2-0.dll",
-                &name("GetModuleHandleW")
-            ),
-            Some(Provenance::Hle)
         );
     }
 

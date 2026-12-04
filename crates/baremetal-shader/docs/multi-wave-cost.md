@@ -306,15 +306,15 @@ Reproduce with the pinned Rust 1.98.1 toolchain. This clone's offline Cargo cach
 is `CARGO_HOME="$PWD/../xcl-tools/cargo"`; use `CARGO_TARGET_DIR=target` throughout.
 
 ```bash
-nice cargo build -j4 --offline --release --target x86_64-apple-darwin -p baremetal
-nice cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-shader
-nice cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-gpu --no-run
+nice cargo build -j4 --offline --release -p baremetal
+nice cargo test -j4 --offline --release -p baremetal-shader
+nice cargo test -j4 --offline --release -p baremetal-gpu --no-run
 git diff --check
 
-nice cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-shader -- \
+nice cargo test -j4 --offline --release -p baremetal-shader -- \
   --skip emit::wave32_tests::a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves
 
-nice cargo run -j4 --offline --release --target x86_64-apple-darwin \
+nice cargo run -j4 --offline --release \
   -p baremetal-shader --example sweep -- \
   "$HOME/.cache/baremetal/cache/native-shaders/containers" -j 4 \
   --list /tmp/native-shader-loop-files.txt > /tmp/native-shader-r4-final.tsv
@@ -344,7 +344,7 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixture
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/communicating_gpu.rs"));
 ```
 
-Run on native arm64 with all three new switches unset, **not** under Rosetta:
+Run on native arm64 with all three new switches unset:
 
 ```bash
 CARGO_TARGET_DIR=target nice cargo test -j4 --offline --release -p baremetal-gpu predicated_multi_wave -- --nocapture

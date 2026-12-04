@@ -12,7 +12,7 @@
 //! The C runtime (`api-ms-win-crt-*`) is not here.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -870,15 +870,13 @@ pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut
 
 pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
     // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, RDRAND: the console's CPU has them.
-    // AVX and AVX2 (39, 40) only on the arm64 path, whose recompiled code lifts them; under
-    // Rosetta the answer stays as it was before that port (#166).
+    // AVX and AVX2 (39, 40) too: the recompiled code lifts them (#166).
     // The GDK reference says the Series X|S CPU supports AVX2, BMI and FMA, and not AVX-512.
     // guess: the console's own `IsProcessorFeaturePresent` also answers yes for AVX and AVX2;
     // the reference gives the instruction sets, not that function's answers.
     // Not `__fastfail` (23): a failure then goes through `abort`, which we log.
     i32::from(
-        matches!(feature, 6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38)
-            || cfg!(target_arch = "aarch64") && matches!(feature, 39 | 40),
+        matches!(feature, 6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38 | 39 | 40),
     )
 }
 
@@ -1055,14 +1053,46 @@ pub extern "system" fn GetCommandLineA() -> *const u8 {
     LINE.as_ptr()
 }
 
-/// The variable `name` of the process environment, which the C runtime's `getenv` reads too:
+/// The host's environment as the title first sees it; entries that are not UTF-8 are converted
+/// with losses rather than panicking.
+pub(crate) fn host_env() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The title's environment (#26): a copy of the host's taken at first use. The title's sets and
+/// removes change only this copy, so they never reach the host's environment, where our own
+/// switches are read and where `set_var` is unsafe once threads run.
+static GUEST_ENV: LazyLock<Mutex<Vec<(String, String)>>> = LazyLock::new(|| Mutex::new(host_env()));
+
+/// The variable `name` of the title's environment, which the C runtime's `getenv` reads too:
 /// its own name and its value, matched ignoring case as Windows does.
-fn env_entry(name: &str) -> Option<(String, String)> {
-    std::env::var(name).ok().map(|v| (name.to_string(), v)).or_else(|| {
-        std::env::vars_os()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-    })
+pub(crate) fn env_entry(name: &str) -> Option<(String, String)> {
+    let env = lock(&GUEST_ENV);
+    env.iter()
+        .find(|(k, _)| k == name)
+        .or_else(|| env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
+        .cloned()
+}
+
+/// Sets `name` in the title's environment (an existing variable of any case keeps its name), or
+/// removes every variable of that name in any case for `None`. The caller checks the name.
+pub(crate) fn put_guest_env(name: &str, value: Option<&str>) {
+    let mut env = lock(&GUEST_ENV);
+    let key = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_string(), |(k, _)| k.clone());
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    if let Some(v) = value {
+        env.push((key, v.to_string()));
+    }
 }
 
 /// `GetEnvironmentVariable`'s result for `value` and the title's buffer of `size` units: the
@@ -1085,27 +1115,12 @@ fn put_env_value<T: Copy + Default>(value: Option<Vec<T>>, buf: *mut T, size: u3
 
 /// Sets `name` (an existing variable of any case) to `value`, or removes it for `None`.
 fn set_env(name: &str, value: Option<&str>) -> i32 {
-    // The host's environment takes no `=` in a name (Windows' hidden `=C:` ones included).
+    // No `=` in a name, as on Windows (its hidden `=C:` ones included).
     if name.is_empty() || name.contains('=') {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // One title writer at a time, so the name matched ignoring case is still the one set (two
-    // threads setting `Foo` and `FOO` would otherwise make two variables).
-    static WRITING: Mutex<()> = Mutex::new(());
-    let _writing = lock(&WRITING);
-    let key = env_entry(name).map_or_else(|| name.to_string(), |(k, _)| k);
-    // shortcut: std::env locks around each of its calls, so this cannot race the C runtime's
-    // getenv (std::env too) or GetEnvironmentVariable; host C code that calls libc's getenv
-    // while a title thread sets a variable still can. Move to a title-private environment if a
-    // crash ever points there.
-    // SAFETY: the process environment, changed as the title asks, as `_putenv` does.
-    unsafe {
-        match value {
-            Some(v) => std::env::set_var(&key, v),
-            None => std::env::remove_var(&key),
-        }
-    }
+    put_guest_env(name, value);
     1
 }
 
@@ -1332,7 +1347,7 @@ pub extern "system" fn CreateMutexExW(
 }
 
 pub extern "system" fn ReleaseMutex(handle: *mut c_void) -> i32 {
-    let mutex = match lock(&super::HANDLES).get(&(handle as usize)) {
+    let mutex = match super::handles_exclusive().get(&(handle as usize)) {
         Some(Object::Mutex(m)) => Some(m.clone()),
         _ => None,
     };
@@ -1483,7 +1498,7 @@ fn until(due: i64) -> Duration {
 }
 
 fn timer_of(handle: *mut c_void) -> Option<Arc<TimerObject>> {
-    match lock(&super::HANDLES).get(&(handle as usize)) {
+    match super::handles_exclusive().get(&(handle as usize)) {
         Some(Object::Timer(t)) => Some(t.clone()),
         _ => None,
     }
@@ -2331,17 +2346,26 @@ pub extern "system" fn GetFileTime(
     1
 }
 
-// shortcut: times and attributes are not changed (the host's own stay).
+// shortcut: times and attributes are not changed (the host's own stay), so a read-back after a
+// set returns the old values; each call says so once in the log.
 pub extern "system" fn SetFileTime(
     _handle: *mut c_void,
     _created: *const u64,
     _accessed: *const u64,
     _written: *const u64,
 ) -> i32 {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("SetFileTime changes nothing (shortcut): the host's times stay");
+    }
     1
 }
 
 pub extern "system" fn SetFileAttributesW(_path: *const u16, _attributes: u32) -> i32 {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("SetFileAttributesW changes nothing (shortcut): the host's attributes stay");
+    }
     1
 }
 
@@ -2376,17 +2400,70 @@ pub extern "system" fn GetTempPathW(size: u32, out: *mut u16) -> u32 {
     (text.len() - 1) as u32
 }
 
-pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, _flags: u32) -> i32 {
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+/// Without `MOVEFILE_REPLACE_EXISTING` an existing destination fails the move with
+/// `ERROR_ALREADY_EXISTS` and nothing moves, as Win32's `MoveFileExW` documents; with it the
+/// destination is replaced. The other flags change nothing here: `MOVEFILE_WRITE_THROUGH` (the
+/// rename is done when the call returns), `MOVEFILE_COPY_ALLOWED` (a move between host volumes
+/// still fails, `ERROR_NOT_SAME_DEVICE`; the drives are folders on one volume in practice),
+/// `MOVEFILE_DELAY_UNTIL_REBOOT` and the rest.
+pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
     let (Some(from), Some(to)) = (files::wide_path(from), files::wide_path(to)) else {
         set_error(ERROR_FILE_NOT_FOUND);
         return 0;
     };
-    match std::fs::rename(&from, &to) {
+    let moved = if flags & MOVEFILE_REPLACE_EXISTING != 0 {
+        std::fs::rename(&from, &to)
+    } else {
+        rename_exclusive(&from, &to)
+    };
+    match moved {
         Ok(()) => 1,
         Err(e) => {
-            set_error(files::win32_error(&e, &from));
+            set_error(match e.kind() {
+                std::io::ErrorKind::AlreadyExists => ERROR_ALREADY_EXISTS,
+                _ => files::win32_error(&e, &from),
+            });
             0
         }
+    }
+}
+
+/// `rename` that fails with `EEXIST` when `to` exists: `renamex_np(RENAME_EXCL)`, so no other
+/// thread can create `to` between a check and the rename. A rename onto the same file under its
+/// one name (a case change on a case-insensitive volume) is allowed, as on Windows; two hard
+/// links to one file are two names, so that is a collision. A volume without exclusive renames
+/// (`ENOTSUP`, exFAT) gets a check, then `rename`.
+fn rename_exclusive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let c = |p: &std::path::Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (c_from, c_to) = (c(from)?, c(to)?);
+    // SAFETY: two NUL-terminated paths.
+    if unsafe { libc::renamex_np(c_from.as_ptr(), c_to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    // `to` names `from`'s file, which has no other name: `to` is `from` in another case. (POSIX
+    // `rename` between two hard links of one file does nothing and succeeds.)
+    let same_name = || {
+        let id = |p: &std::path::Path| {
+            std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino(), m.nlink()))
+        };
+        matches!((id(from), id(to)), (Ok(a), Ok(b)) if a == b && a.2 == 1)
+    };
+    match e.raw_os_error() {
+        Some(libc::EEXIST) if same_name() => std::fs::rename(from, to),
+        Some(libc::ENOTSUP) if std::fs::symlink_metadata(to).is_ok() && !same_name() => {
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        }
+        Some(libc::ENOTSUP) => std::fs::rename(from, to),
+        _ => Err(e),
     }
 }
 
@@ -2408,18 +2485,59 @@ pub extern "system" fn CreateFile2(
     )
 }
 
+const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x1;
+
+/// `parameters` is a `COPYFILE2_EXTENDED_PARAMETERS` (`dwSize`, `dwCopyFlags`, then the cancel
+/// flag, progress routine and its context) or null. With `COPY_FILE_FAIL_IF_EXISTS` an existing
+/// destination fails the copy with `HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)` and is left alone,
+/// as Win32's `CopyFile2` documents; without it the destination is overwritten. The other copy
+/// flags change nothing, and the progress routine is never called.
 pub extern "system" fn CopyFile2(
     from: *const u16,
     to: *const u16,
-    _parameters: *const c_void,
+    parameters: *const c_void,
 ) -> i32 {
     let (Some(from), Some(to)) = (files::wide_path(from), files::wide_path(to)) else {
         return 0x8007_0002_u32 as i32; // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
     };
-    match std::fs::copy(&from, &to) {
-        Ok(_) => 0,
+    let flags = if parameters.is_null() {
+        0
+    } else {
+        // SAFETY: the title's COPYFILE2_EXTENDED_PARAMETERS: `dwSize`, then `dwCopyFlags`.
+        let [size, flags] = unsafe { parameters.cast::<[u32; 2]>().read_unaligned() };
+        // A `dwSize` below 8 is read as no flags (Windows would return E_INVALIDARG).
+        if size >= 8 { flags } else { 0 }
+    };
+    let copied = if flags & COPY_FILE_FAIL_IF_EXISTS != 0 {
+        copy_new(&from, &to)
+    } else {
+        std::fs::copy(&from, &to).map(drop)
+    };
+    match copied {
+        Ok(()) => 0,
         Err(e) => 0x8007_0000_u32 as i32 | files::win32_error(&e, &from) as i32,
     }
+}
+
+/// `std::fs::copy` into a file it creates: `EEXIST` if `to` exists, with no window between a
+/// check and the create (`O_EXCL`). A failed copy removes what it created.
+fn copy_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() {
+        // As `std::fs::copy`, which copies only files.
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut destination = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let copied = std::io::copy(&mut source, &mut destination)
+        .and_then(|_| destination.set_permissions(metadata.permissions()));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    copied
 }
 
 pub extern "system" fn CreateHardLinkW(
@@ -2993,16 +3111,13 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_consoles_cpu_has_avx_and_avx2_on_the_arm64_path() {
+    fn the_consoles_cpu_has_avx_and_avx2() {
         use super::IsProcessorFeaturePresent as present;
-        // The SSE levels AVX builds on, on every host.
-        for feature in [6, 10, 13, 36, 37, 38] {
+        // The SSE levels AVX builds on, then PF_AVX_INSTRUCTIONS_AVAILABLE and
+        // PF_AVX2_INSTRUCTIONS_AVAILABLE, which the recompiled code lifts (#166).
+        for feature in [6, 10, 13, 36, 37, 38, 39, 40] {
             assert_eq!(present(feature), 1, "feature {feature}");
         }
-        // PF_AVX_INSTRUCTIONS_AVAILABLE, PF_AVX2_INSTRUCTIONS_AVAILABLE: for recompiled code on
-        // arm64 only; the Rosetta path keeps its answer from before that port (#166).
-        let avx = i32::from(cfg!(target_arch = "aarch64"));
-        assert_eq!((present(39), present(40)), (avx, avx));
         // AVX-512 (41) and the ARM codes are not.
         assert_eq!(present(41), 0);
         assert_eq!(present(29), 0);
@@ -3132,8 +3247,15 @@ mod tests {
             (n, buf)
         };
         assert_eq!(SetEnvironmentVariableA(name.as_ptr(), c"abc".as_ptr().cast()), 1);
-        // The C runtime's getenv reads the same environment.
-        assert_eq!(std::env::var("BAREMETAL_TEST_ENV_5E2B").as_deref(), Ok("abc"));
+        // The title's set stays in its own environment, which the C runtime's getenv reads
+        // too, and never reaches the host's (#26).
+        assert!(std::env::var_os("BAREMETAL_TEST_ENV_5E2B").is_none());
+        assert_eq!(
+            env_entry("BAREMETAL_TEST_ENV_5E2B")
+                .map(|(_, v)| v)
+                .as_deref(),
+            Some("abc")
+        );
         assert_eq!(get(8), (3, *b"abc\0xxxx"));
         // Too small for the value and its NUL: the room needed, nothing written.
         assert_eq!(get(3), (4, *b"xxxxxxxx"));
@@ -3145,8 +3267,11 @@ mod tests {
         // Another case names the same variable.
         let value: Vec<u16> = "xyzw".encode_utf16().chain([0]).collect();
         assert_eq!(SetEnvironmentVariableW(wide.as_ptr(), value.as_ptr()), 1);
-        assert_eq!(std::env::var("BAREMETAL_TEST_ENV_5E2B").as_deref(), Ok("xyzw"));
-        assert!(std::env::var("baremetal_test_env_5e2b").is_err());
+        assert_eq!(
+            env_entry("baremetal_test_env_5e2b"),
+            Some(("BAREMETAL_TEST_ENV_5E2B".into(), "xyzw".into()))
+        );
+        assert!(std::env::var_os("BAREMETAL_TEST_ENV_5E2B").is_none());
         assert_eq!(SetEnvironmentVariableA(name.as_ptr(), c"".as_ptr().cast()), 1);
         assert_eq!(get(8), (0, *b"\0xxxxxxx"));
         // A null value removes it.
@@ -3290,111 +3415,6 @@ mod tests {
 
     const ONE_HOUR_DUE: i64 = -3600 * TICKS_PER_SECOND as i64;
 
-    // Title callbacks here are bridge stubs: the Rosetta host only.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn disarming_a_threadpool_timer_does_not_wait_for_its_deadline() {
-        static CALLS: AtomicU32 = AtomicU32::new(0);
-        extern "C" fn count(_instance: usize, _context: usize, _timer: usize) {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-        }
-
-        let (done, result) = std::sync::mpsc::channel();
-        let callback = native::host_callbacks(&[(count as *const () as usize, false)]).unwrap()[0];
-        std::thread::spawn(move || {
-            let timer = CreateThreadpoolTimer(callback, 0, std::ptr::null());
-            SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
-            SetThreadpoolTimer(timer, std::ptr::null(), 0, 0);
-            WaitForThreadpoolTimerCallbacks(timer, 0);
-            CloseThreadpoolTimer(timer);
-            let _ = done.send(());
-        });
-        result.recv_timeout(Duration::from_millis(750)).unwrap();
-        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
-    }
-
-    // Title callbacks here are bridge stubs: the Rosetta host only.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn canceling_a_queued_timer_callback_preserves_the_armed_deadline() {
-        let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            extern "C" fn unused(_instance: usize, _context: usize, _timer: usize) {}
-            let callback =
-                native::host_callbacks(&[(unused as *const () as usize, false)]).unwrap()[0];
-            let timer = CreateThreadpoolTimer(callback, 0, std::ptr::null());
-            SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
-            WaitForThreadpoolTimerCallbacks(timer, 0);
-
-            // Hold a submission between queueing and dispatch without racing a worker thread.
-            // SAFETY: the allocated timer lives through close.
-            let o = unsafe { &*timer };
-            let (generation, ticket) = {
-                let mut state = lock(&o.state);
-                (state.timer_generation, state.queue_callback())
-            };
-            WaitForThreadpoolTimerCallbacks(timer, 1);
-            {
-                let mut state = lock(&o.state);
-                assert_eq!(state.timer_generation, generation);
-                assert!(!state.take_queued(ticket));
-            }
-            CloseThreadpoolTimer(timer);
-            let _ = done.send(());
-        });
-        result.recv_timeout(Duration::from_millis(750)).unwrap();
-    }
-
-    // Title callbacks here are bridge stubs: the Rosetta host only.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn a_threadpool_timer_waits_for_a_running_callback_after_rearm() {
-        use std::sync::mpsc::{self, RecvTimeoutError};
-
-        struct Gate {
-            entered: mpsc::Sender<()>,
-            release: Mutex<mpsc::Receiver<()>>,
-        }
-        extern "C" fn block(_instance: usize, context: usize, _timer: usize) {
-            // SAFETY: the test keeps this gate alive through close.
-            let gate = unsafe { &*(context as *const Gate) };
-            let _ = gate.entered.send(());
-            let _ = lock(&gate.release).recv();
-        }
-
-        let callback = native::host_callbacks(&[(block as *const () as usize, false)]).unwrap()[0];
-        for cancel in [0, 1] {
-            let (entered, started) = mpsc::channel();
-            let (release, resume) = mpsc::channel();
-            let gate = Box::leak(Box::new(Gate {
-                entered,
-                release: Mutex::new(resume),
-            }));
-            let timer =
-                CreateThreadpoolTimer(callback, gate as *const Gate as usize, std::ptr::null());
-            SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
-            SetThreadpoolTimer(timer, &0, 0, 0);
-            started.recv_timeout(Duration::from_secs(1)).unwrap();
-            SetThreadpoolTimer(timer, std::ptr::null(), 0, 0);
-
-            let (waiting, ready) = mpsc::sync_channel(0);
-            let (done, result) = mpsc::channel();
-            let handle = timer as usize;
-            let waiter = std::thread::spawn(move || {
-                waiting.send(()).unwrap();
-                WaitForThreadpoolTimerCallbacks(handle as *mut PoolObject, cancel);
-                let _ = done.send(());
-            });
-            ready.recv().unwrap();
-            let before_release = result.recv_timeout(Duration::from_millis(50));
-            release.send(()).unwrap();
-            assert_eq!(before_release, Err(RecvTimeoutError::Timeout));
-            result.recv_timeout(Duration::from_secs(1)).unwrap();
-            waiter.join().unwrap();
-            CloseThreadpoolTimer(timer);
-        }
-    }
-
     #[test]
     fn a_waitable_timer_signals_when_due() {
         let timer = CreateWaitableTimerW(std::ptr::null(), 1, std::ptr::null());
@@ -3469,37 +3489,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!lock(&inner.state).worker_running);
-    }
-
-    // Title callbacks here are bridge stubs: the Rosetta host only.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn wait_for_threadpool_work_callbacks_cancels_queued_submissions_when_requested() {
-        static CALLS: AtomicU32 = AtomicU32::new(0);
-        extern "C" fn bump(_instance: usize, _context: usize, _work: usize) {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-        }
-
-        let (done, result) = std::sync::mpsc::channel();
-        let callback = native::host_callbacks(&[(bump as *const () as usize, false)]).unwrap()[0];
-        std::thread::spawn(move || {
-            let work = CreateThreadpoolWork(callback, 0, std::ptr::null());
-            SubmitThreadpoolWork(work);
-            WaitForThreadpoolWorkCallbacks(work, 0);
-            assert_eq!(CALLS.load(Ordering::Relaxed), 1);
-
-            // Hold a queued work ticket and cancel pending callbacks via `cancel = 1`.
-            // SAFETY: `work` lives until `CloseThreadpoolWork` below.
-            let o = unsafe { &*work };
-            let ticket = lock(&o.state).queue_callback();
-            WaitForThreadpoolWorkCallbacks(work, 1);
-            assert!(!lock(&o.state).take_queued(ticket));
-            assert_eq!(CALLS.load(Ordering::Relaxed), 1);
-
-            CloseThreadpoolWork(work);
-            let _ = done.send(());
-        });
-        result.recv_timeout(Duration::from_millis(750)).unwrap();
     }
 
     #[test]
@@ -3670,139 +3659,6 @@ mod tests {
         assert_eq!(super::super::GetLastError(), ERROR_GEN_FAILURE);
     }
 
-    // Title callbacks here are bridge stubs: the Rosetta host only.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn fls_destructors_duplicate_handle_open_thread_exit_thread_and_pooled_work() {
-        for sym in ["DuplicateHandle", "GetThreadId", "ExitThread", "OpenThread"] {
-            assert!(
-                super::super::lookup("kernel32.dll", sym).is_some(),
-                "missing kernel32!{sym}"
-            );
-        }
-
-        static DESTROYED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-        static ACTIVE_SLOT: AtomicU32 = AtomicU32::new(0);
-
-        extern "C" fn on_fls_destroy(value: usize) {
-            let slot = ACTIVE_SLOT.load(Ordering::Acquire);
-            lock(&DESTROYED).push((value, FlsGetValue(slot)));
-        }
-
-        let cb = native::host_callbacks(&[(on_fls_destroy as *const () as usize, false)]).unwrap()[0];
-        let slot = FlsAlloc(cb);
-        ACTIVE_SLOT.store(slot, Ordering::Release);
-        lock(&DESTROYED).clear();
-
-        // `FlsFree` invokes the destructor for every live thread with a non-zero value and clears
-        // the slot beforehand so `FlsGetValue(slot)` reads 0 inside the destructor.
-        assert_eq!(FlsSetValue(slot, 0x11), 1);
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (hold_tx, hold_rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            assert_eq!(FlsSetValue(slot, 0x22), 1);
-            ready_tx.send(()).unwrap();
-            hold_rx.recv().unwrap();
-        });
-        ready_rx.recv().unwrap();
-        assert_eq!(FlsFree(slot), 1);
-        hold_tx.send(()).unwrap();
-        worker.join().unwrap();
-        let mut got = lock(&DESTROYED).clone();
-        got.sort_unstable();
-        assert_eq!(got, vec![(0x11, 0), (0x22, 0)]);
-
-        // `CreateThread` + `OpenThread` + `DuplicateHandle` + `ExitThread` + FLS exit destructor.
-        let exit_slot = FlsAlloc(cb);
-        ACTIVE_SLOT.store(exit_slot, Ordering::Release);
-        lock(&DESTROYED).clear();
-
-        extern "C" fn thread_entry(slot: usize) -> u32 {
-            assert_eq!(FlsSetValue(slot as u32, 0x77), 1);
-            super::super::ExitThread(0x42);
-        }
-
-        let entry =
-            native::host_callbacks(&[(thread_entry as *const () as usize, false)]).unwrap()[0];
-        let mut tid = 0u32;
-        let h = super::super::CreateThread(
-            std::ptr::null(),
-            0,
-            entry,
-            exit_slot as usize as *mut c_void,
-            super::super::CREATE_SUSPENDED,
-            &mut tid,
-        );
-        assert!(!h.is_null() && tid != 0);
-        assert_eq!(super::super::GetThreadId(h), tid);
-
-        let opened = OpenThread(0, 0, tid);
-        assert!(!opened.is_null());
-        assert_eq!(super::super::GetThreadId(opened), tid);
-
-        let proc = GetCurrentProcess() as *mut c_void;
-        let mut dup_thread = std::ptr::null_mut();
-        assert_eq!(
-            super::super::DuplicateHandle(proc, opened, proc, &mut dup_thread, 0, 0, 0x3),
-            1
-        );
-        assert_eq!(super::super::CloseHandle(opened), 0);
-        assert_eq!(super::super::ResumeThread(dup_thread), 1);
-        assert_eq!(super::super::WaitForSingleObject(dup_thread, 5_000), 0);
-        assert_eq!(lock(&DESTROYED).as_slice(), &[(0x77, 0)]);
-        let mut code = 0u32;
-        assert_eq!(super::super::GetExitCodeThread(h, &mut code), 1);
-        assert_eq!(code, 0x42);
-        assert_eq!(super::super::CloseHandle(dup_thread), 1);
-        assert_eq!(super::super::CloseHandle(h), 1);
-        assert_eq!(FlsFree(exit_slot), 1);
-
-        // `DuplicateHandle` on `GetCurrentProcess` and `GetCurrentThread`.
-        let mut dup_proc = std::ptr::null_mut();
-        let mut dup_self = std::ptr::null_mut();
-        assert_eq!(
-            super::super::DuplicateHandle(proc, proc, proc, &mut dup_proc, 0, 0, 0x2),
-            1
-        );
-        assert_eq!(GetProcessId(dup_proc as isize), std::process::id());
-        assert_eq!(
-            super::super::DuplicateHandle(
-                dup_proc,
-                GetCurrentThread() as *mut c_void,
-                dup_proc,
-                &mut dup_self,
-                0,
-                0,
-                0x2
-            ),
-            1
-        );
-        assert_eq!(super::super::GetThreadId(dup_self), thread::current_id());
-        assert_eq!(super::super::CloseHandle(dup_self), 1);
-        assert_eq!(super::super::CloseHandle(dup_proc), 1);
-
-        // `SubmitThreadpoolWork` runs on reusable >= 8 MiB worker threads.
-        static STACK_BYTES: AtomicU64 = AtomicU64::new(0);
-        static WORKER_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-        extern "C" fn measure_work(_instance: usize, _context: usize, _work: usize) {
-            let (mut low, mut high) = (0usize, 0usize);
-            GetCurrentThreadStackLimits(&raw mut low, &raw mut high);
-            STACK_BYTES.store((high - low) as u64, Ordering::Release);
-            lock(&WORKER_TIDS).push(thread::current_id());
-        }
-        let work_cb =
-            native::host_callbacks(&[(measure_work as *const () as usize, false)]).unwrap()[0];
-        let work = CreateThreadpoolWork(work_cb, 0, std::ptr::null());
-        for _ in 0..2 {
-            SubmitThreadpoolWork(work);
-            WaitForThreadpoolWorkCallbacks(work, 0);
-        }
-        CloseThreadpoolWork(work);
-        assert!(STACK_BYTES.load(Ordering::Acquire) >= super::super::MIN_STACK as u64);
-        let tids = lock(&WORKER_TIDS).clone();
-        assert_eq!(tids.len(), 2);
-        assert_eq!(tids[0], tids[1]);
-    }
 }
 
 #[cfg(test)]
@@ -3826,5 +3682,121 @@ mod console_mode_tests {
         );
         assert_eq!((got, kind, size), (0, 4, 4));
         assert_eq!(value, crate::modules::xsystem::console_mode(baremetal_gpu::console::current()));
+    }
+}
+
+#[cfg(test)]
+mod file_collision_tests {
+    use super::*;
+
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.to_str().unwrap().encode_utf16().chain([0]).collect()
+    }
+
+    /// `MoveFileExW` replaces an existing destination only with `MOVEFILE_REPLACE_EXISTING`;
+    /// without it the move fails with `ERROR_ALREADY_EXISTS` and both files stay (#497).
+    #[test]
+    fn move_file_ex_replaces_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.dat"), dir.path().join("b.dat"));
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&b, b"old").unwrap();
+
+        set_error(0);
+        assert_eq!(MoveFileExW(wide(&a).as_ptr(), wide(&b).as_ptr(), 0), 0);
+        assert_eq!(super::super::GetLastError(), 183, "ERROR_ALREADY_EXISTS");
+        assert_eq!(std::fs::read(&a).unwrap(), b"new");
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+
+        // MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH change nothing about a collision.
+        assert_eq!(MoveFileExW(wide(&a).as_ptr(), wide(&b).as_ptr(), 0xA), 0);
+        assert_eq!(super::super::GetLastError(), 183);
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+
+        assert_eq!(MoveFileExW(wide(&a).as_ptr(), wide(&b).as_ptr(), 0x1), 1);
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+
+        // A free destination needs no flag.
+        let c = dir.path().join("c.dat");
+        assert_eq!(MoveFileExW(wide(&b).as_ptr(), wide(&c).as_ptr(), 0), 1);
+        assert!(!b.exists());
+        assert_eq!(std::fs::read(&c).unwrap(), b"new");
+
+        // A case change is a move onto the same file (on a case-insensitive volume): allowed.
+        let upper = dir.path().join("C.DAT");
+        assert_eq!(MoveFileExW(wide(&c).as_ptr(), wide(&upper).as_ptr(), 0), 1);
+        assert_eq!(std::fs::read(&upper).unwrap(), b"new");
+        assert_eq!(MoveFileExW(wide(&upper).as_ptr(), wide(&c).as_ptr(), 0), 1);
+
+        // Two hard links to one file are two names: a collision, and both stay.
+        let link = dir.path().join("link.dat");
+        std::fs::hard_link(&c, &link).unwrap();
+        set_error(0);
+        assert_eq!(MoveFileExW(wide(&c).as_ptr(), wide(&link).as_ptr(), 0), 0);
+        assert_eq!(super::super::GetLastError(), 183);
+        assert!(c.exists() && link.exists());
+        std::fs::remove_file(&link).unwrap();
+
+        // A missing source is still that, flag or not.
+        set_error(0);
+        assert_eq!(MoveFileExW(wide(&a).as_ptr(), wide(&c).as_ptr(), 0), 0);
+        assert_eq!(super::super::GetLastError(), 2, "ERROR_FILE_NOT_FOUND");
+        assert_eq!(std::fs::read(&c).unwrap(), b"new");
+    }
+
+    /// `COPYFILE2_EXTENDED_PARAMETERS`: `dwSize`, `dwCopyFlags`, then pointers.
+    #[repr(C)]
+    struct CopyParameters {
+        size: u32,
+        flags: u32,
+        cancel: *const i32,
+        progress: *const c_void,
+        context: *const c_void,
+    }
+
+    /// `CopyFile2` with `COPY_FILE_FAIL_IF_EXISTS` leaves an existing destination alone and
+    /// returns `HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)`; without it (or without parameters) it
+    /// overwrites (#497).
+    #[test]
+    fn copy_file2_fails_on_an_existing_file_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.dat"), dir.path().join("b.dat"));
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&b, b"old").unwrap();
+        let parameters = |flags| CopyParameters {
+            size: size_of::<CopyParameters>() as u32,
+            flags,
+            cancel: std::ptr::null(),
+            progress: std::ptr::null(),
+            context: std::ptr::null(),
+        };
+        let copy = |p: Option<&CopyParameters>| {
+            let p = p.map_or(std::ptr::null(), |p| std::ptr::from_ref(p).cast());
+            CopyFile2(wide(&a).as_ptr(), wide(&b).as_ptr(), p)
+        };
+
+        let fail = parameters(0x1);
+        assert_eq!(copy(Some(&fail)) as u32, 0x8007_0050, "ERROR_FILE_EXISTS");
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+
+        // A free destination is made.
+        std::fs::remove_file(&b).unwrap();
+        assert_eq!(copy(Some(&fail)), 0);
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+
+        std::fs::write(&b, b"old").unwrap();
+        assert_eq!(copy(Some(&parameters(0))), 0);
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+
+        std::fs::write(&b, b"old").unwrap();
+        assert_eq!(copy(None), 0);
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+
+        // A missing source wins over an existing destination, as before.
+        std::fs::remove_file(&a).unwrap();
+        let missing = copy(Some(&fail)) as u32;
+        assert_eq!(missing, 0x8007_0002, "ERROR_FILE_NOT_FOUND");
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
     }
 }

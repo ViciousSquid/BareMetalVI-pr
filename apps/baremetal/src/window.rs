@@ -4,44 +4,85 @@
 //!
 //! AppKit is reached through the Objective-C runtime (`objc2`'s `msg_send!`), with no binding
 //! crate for it. The loop is `nextEventMatchingMask:` by hand rather than `[NSApp run]`, so the
-//! title finishing is noticed without a delegate class.
+//! title finishing is noticed without entering the application run loop.
 
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // No binding crate links AppKit or GameController, so their classes would not be registered
 // without this.
 #[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
 #[link(name = "GameController", kind = "framework")]
 unsafe extern "C" {}
 
-/// `CGColorRef`'s target, opaque, encoded as Core Animation's setters expect.
+/// `CGColorRef`'s target, opaque, encoded as Core Animation returns it.
+#[cfg(test)]
 #[repr(C)]
 struct CGColor([u8; 0]);
 // SAFETY: the encoding of a `CGColorRef` (`^{CGColor=}`).
+#[cfg(test)]
 unsafe impl objc2::encode::RefEncode for CGColor {
     const ENCODING_REF: objc2::encode::Encoding =
         objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColor", &[]));
 }
 
+#[repr(C)]
+struct CGEvent([u8; 0]);
+// SAFETY: the encoding of a `CGEventRef`.
+unsafe impl objc2::encode::RefEncode for CGEvent {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGEvent", &[]));
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGColorCreateSRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut CGColor;
-    fn CGColorRelease(color: *mut CGColor);
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+    fn CGEventGetDoubleValueField(event: *const CGEvent, field: u32) -> f64;
 }
 
 use anyhow::{Context, Result};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{class, msg_send};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSActivityOptions, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+};
 
 /// Content size in points.
 pub const WIDTH: usize = 1920;
 pub const HEIGHT: usize = 1080;
+
+/// A process activity for the lifetime of the windowed run. Idle system sleep is allowed.
+struct WindowActivity {
+    process: Retained<NSProcessInfo>,
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl WindowActivity {
+    fn begin(enabled: bool) -> Option<Self> {
+        enabled.then(|| autoreleasepool(|_| {
+            let process = NSProcessInfo::processInfo();
+            let token = process.beginActivityWithOptions_reason(
+                NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+                    | NSActivityOptions::LatencyCritical,
+                &NSString::from_str("baremetal windowed runtime"),
+            );
+            Self { process, token }
+        }))
+    }
+}
+
+impl Drop for WindowActivity {
+    fn drop(&mut self) {
+        // SAFETY: the activity token came from this NSProcessInfo instance.
+        unsafe { self.process.endActivity(&self.token) };
+    }
+}
 
 /// Shows a window over `layer` (a `CAMetalLayer`) and runs `title` on a thread of its own until
 /// it returns, or the window is closed (then the process exits). Call on the main thread.
@@ -60,8 +101,23 @@ pub fn run<T: Send + 'static>(
         Instant::now(),
         enabled,
     );
+    let hud_path = settings_hud_path(
+        std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH").map(PathBuf::from),
+        std::env::var_os("BAREMETAL_SETTINGS_ICON_PATH").map(PathBuf::from),
+    );
+    let silent_preference = SavedPreference::new(
+        hud_path.as_ref().map(|path| path.with_file_name("SilentMode")),
+        Instant::now(),
+        enabled,
+    );
+    let mute_switch = &baremetal_core::switches::MUTE;
+    let mute_override = mute_switch.is_set().then(|| mute_switch.on());
     // SAFETY: AppKit calls on the main thread with objects of the right classes.
     let window = unsafe { open(layer, frame_preference.saved) }?;
+    if mute_override.is_none() {
+        baremetal_hle::posix::set_windowed_mute(silent_preference.saved);
+    }
+    let activity = WindowActivity::begin(baremetal_core::switches::NATIVE_NO_APPNAP.on());
     if engagement_menu.is_none() {
         baremetal_gpu::watch_first_window_drawable();
     }
@@ -76,7 +132,7 @@ pub fn run<T: Send + 'static>(
         .context("starting the title")?;
     // SAFETY: as above.
     unsafe {
-        event_loop(&window, engagement_menu, frame_preference, || {
+        event_loop(&window, engagement_menu, frame_preference, hud_path, silent_preference, mute_override, || {
             done.lock().is_ok_and(|d| d.is_some())
         })
     };
@@ -87,25 +143,34 @@ pub fn run<T: Send + 'static>(
             // The window was closed.
             use std::io::Write;
             let _ = std::io::stdout().flush();
+            crate::shutdown_gpu();
+            drop(activity);
             std::process::exit(0);
         }
     }
+}
+
+#[test]
+fn window_activity_is_opt_in_and_can_end_without_a_window() {
+    assert!(WindowActivity::begin(false).is_none());
+    let activity = WindowActivity::begin(true).expect("a process activity");
+    drop(activity);
 }
 
 unsafe extern "C" {
     fn pthread_main_np() -> i32;
 }
 
-/// Header prefix for the window title (`baremetal  |  Series S (41d6563)`).
-fn window_prefix(console: baremetal_hle::console::Console, commit: &str) -> String {
-    let model = match console {
-        baremetal_hle::console::Console::SeriesX => "Series X",
-        baremetal_hle::console::Console::SeriesS => "Series S",
-    };
-    match commit {
-        "" | "unknown" => format!("baremetal  |  {model}"),
-        short => format!("baremetal  |  {model} ({short})"),
-    }
+fn app_display_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        // SAFETY: the main bundle provides the display name from its Info.plist.
+        let name: Option<Retained<NSString>> = unsafe {
+            let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+            msg_send![bundle, objectForInfoDictionaryKey: &*NSString::from_str("CFBundleDisplayName")]
+        };
+        name.map_or_else(|| "baremetal".into(), |name| name.to_string())
+    })
 }
 
 const GAME_WINDOW_FRAME: &str = "BareMetalVI Game Window";
@@ -125,32 +190,49 @@ fn set_frame_autosave(window: &AnyObject, remember: bool) {
     }
 }
 
+extern "C" fn shutdown_for_termination() {
+    crate::shutdown_gpu();
+}
+
+unsafe extern "C" fn release_mouse_on_deactivation(window: *const AnyObject) {
+    // SAFETY: the AppKit delegate calls on the main thread with its live game window or null.
+    if let Some(window) = unsafe { window.as_ref() } {
+        unsafe { set_capture(window, false) };
+    }
+}
+
 /// The application, its menu (Quit) and the window, shown.
 unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Retained<AnyObject>> {
     // SAFETY: documented AppKit calls; every receiver is a class or an object just made.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         anyhow::ensure!(!app.is_null(), "no NSApplication");
+        let _: () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::NO];
         let _: Bool = msg_send![app, setActivationPolicy: 0isize]; // regular: a Dock icon and menu
         let menubar: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let item: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];
+        let app_name = app_display_name();
+        let _: () = msg_send![&*item, setTitle: &*NSString::from_str(app_name)];
         let _: () = msg_send![&*menubar, addItem: &*item];
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
+        let _: () = msg_send![&*menu, setTitle: &*NSString::from_str(app_name)];
         unsafe extern "C" {
-            fn bm_settings_add_menu_item(
-                menu: *const AnyObject,
+            fn bm_settings_install_menus(
+                menubar: *const AnyObject,
+                app_menu: *const AnyObject,
                 version: *const std::ffi::c_char,
                 revision: *const std::ffi::c_char,
             );
         }
-        bm_settings_add_menu_item(
+        bm_settings_install_menus(
+            &*menubar,
             &*menu,
             concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
             concat!(env!("BAREMETAL_GIT_COMMIT"), "\0").as_ptr().cast(),
         );
         let quit: Retained<AnyObject> = msg_send![
             msg_send![class!(NSMenuItem), alloc],
-            initWithTitle: &*NSString::from_str("Quit baremetal"),
+            initWithTitle: &*NSString::from_str(&format!("Quit {app_name}")),
             action: objc2::sel!(terminate:),
             keyEquivalent: &*NSString::from_str("q")
         ];
@@ -170,7 +252,19 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             backing: 2usize,
             defer: Bool::NO
         ];
-        let title = window_prefix(baremetal_hle::console::current(), env!("BAREMETAL_GIT_COMMIT"));
+        unsafe extern "C" {
+            fn bm_game_install_termination_delegate(
+                window: *const AnyObject,
+                shutdown: extern "C" fn(),
+                release_mouse: unsafe extern "C" fn(*const AnyObject),
+            );
+        }
+        bm_game_install_termination_delegate(
+            &*window,
+            shutdown_for_termination,
+            release_mouse_on_deactivation,
+        );
+        let title = live_title(None, &HostStats::UNAVAILABLE, None);
         let _: () = msg_send![&*window, setTitle: &*NSString::from_str(&title)];
         // NSWindowCollectionBehaviorFullScreenPrimary (1 << 7): enables Full Screen Spaces so
         // macOS Game Mode engages when the bundled host enters full screen (#29).
@@ -310,7 +404,8 @@ fn modifier_key(code: u16) -> Option<(u8, usize)> {
 /// Returns `true` when it was a gameplay key-down/key-up (Command shortcuts
 /// such as Cmd+Q and flags-changed events are left to AppKit), so the caller
 /// does not forward it and AppKit does not beep.
-unsafe fn key_event(event: *mut AnyObject) -> bool {
+unsafe fn key_event(event: *mut AnyObject, capture: impl Fn(bool)) -> bool {
+    use baremetal_hle::modules::gameinput as input;
     // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
     let kind: usize = unsafe { msg_send![event, type] };
     if kind == 12 {
@@ -331,7 +426,21 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
     let (code, flags): (u16, usize) =
         unsafe { (msg_send![event, keyCode], msg_send![event, modifierFlags]) };
     if flags & (1 << 20) != 0 {
+        if code == 48 && kind == 10 {
+            capture(false);
+        }
         return false;
+    }
+    if code == 53 && kind == 10 && !unsafe { msg_send![event, isARepeat] } {
+        capture(false);
+    }
+    // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE`).
+    if code == 111 && input::mouse_on() {
+        // SAFETY: `isARepeat` is valid on key-down events.
+        if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
+            capture(!CAPTURED.load(Ordering::Relaxed));
+        }
+        return true;
     }
     // F9 (kVK_F9) opens a pass-trace window instead of reaching the title
     // (`BAREMETAL_TRACE_PASSES_KEY=1`, docs/native-host-2.md).
@@ -347,6 +456,125 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
         baremetal_hle::modules::gameinput::set_live_key(vk, kind == 10);
     }
     true
+}
+
+/// Whether the window holds the cursor: hidden, parted from the mouse, which then only
+/// moves the title's view.
+static CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// Holds the cursor (`on`) or lets it go, with every mouse button.
+unsafe fn set_capture(window: &AnyObject, on: bool) {
+    if CAPTURED.load(Ordering::Relaxed) == on {
+        return;
+    }
+    // SAFETY: AppKit calls on the main thread, with the live game window.
+    unsafe {
+        let status = CGAssociateMouseAndMouseCursorPosition(u32::from(!on));
+        if status != 0 {
+            tracing::warn!(status, capture = on, "could not change cursor association");
+            if on {
+                return;
+            }
+        }
+        let _: () = msg_send![window, setAcceptsMouseMovedEvents: Bool::new(on)];
+        if on {
+            let _: () = msg_send![class!(NSCursor), hide];
+        } else {
+            let _: () = msg_send![class!(NSCursor), unhide];
+        }
+    }
+    CAPTURED.store(on, Ordering::Relaxed);
+    if !on {
+        baremetal_hle::modules::gameinput::release_live_mouse();
+    }
+}
+
+/// Hands a mouse event to `GameInput` while the window holds the cursor.
+/// The click that takes the cursor is not passed on. Returns `true` when it took the event;
+/// others (title bar, scroll bars, a free cursor) go to AppKit.
+unsafe fn mouse_event(window: &AnyObject, event: *mut AnyObject) -> bool {
+    use baremetal_hle::modules::gameinput as input;
+    if !input::mouse_on() && !input::mouse_look_on() {
+        return false;
+    }
+    // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
+    let kind: usize = unsafe { msg_send![event, type] };
+    let held = CAPTURED.load(Ordering::Relaxed);
+    match kind {
+        // Left, right and other buttons down.
+        1 | 3 | 25 => {
+            if !held {
+                // SAFETY: a mouse event, and the window has a content view.
+                if kind != 1 || !unsafe { in_content(window, event) } {
+                    return false;
+                }
+                // SAFETY: AppKit calls on the main thread.
+                unsafe { set_capture(window, true) };
+                return CAPTURED.load(Ordering::Relaxed);
+            }
+            // SAFETY: a mouse event.
+            let button: i64 = unsafe { msg_send![event, buttonNumber] };
+            input::set_live_mouse_button(button, true);
+            true
+        }
+        // Buttons up.
+        2 | 4 | 26 if held => {
+            // SAFETY: a mouse event.
+            let button: i64 = unsafe { msg_send![event, buttonNumber] };
+            input::set_live_mouse_button(button, false);
+            true
+        }
+        // Moved and dragged: the cursor is parted from the mouse, but the deltas still come.
+        5 | 6 | 7 | 27 if held => {
+            // SAFETY: a mouse event.
+            let (dx, dy) = unsafe { mouse_motion(event) };
+            input::add_live_mouse_motion(dx, dy);
+            true
+        }
+        // Scroll wheel.
+        22 if held => {
+            // SAFETY: a scroll-wheel event.
+            let (dx, dy, momentum): (f64, f64, usize) = unsafe {
+                (msg_send![event, deltaX], msg_send![event, deltaY], msg_send![event, momentumPhase])
+            };
+            input::add_live_mouse_wheel(dx, dy, momentum != 0);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Read unaccelerated relative motion when WindowServer supplies it.
+unsafe fn mouse_motion(event: *mut AnyObject) -> (f64, f64) {
+    const UNACCELERATED_X: u32 = 170;
+    const UNACCELERATED_Y: u32 = 171;
+    // SAFETY: a live NSEvent for mouse motion or drag; the CGEvent is borrowed.
+    unsafe {
+        let cg_event: *const CGEvent = msg_send![event, CGEvent];
+        if !cg_event.is_null() {
+            let dx = CGEventGetDoubleValueField(cg_event, UNACCELERATED_X);
+            let dy = CGEventGetDoubleValueField(cg_event, UNACCELERATED_Y);
+            if dx != 0.0 || dy != 0.0 {
+                return (dx, dy);
+            }
+        }
+        (msg_send![event, deltaX], msg_send![event, deltaY])
+    }
+}
+
+/// Whether `event` lies in the window's content view and not its title bar.
+unsafe fn in_content(window: &AnyObject, event: *mut AnyObject) -> bool {
+    // SAFETY: `event` is a mouse event; the window has a content view.
+    unsafe {
+        let ours: *mut AnyObject = msg_send![event, window];
+        if !std::ptr::eq(ours, window) {
+            return false;
+        }
+        let at: NSPoint = msg_send![event, locationInWindow];
+        let view: *mut AnyObject = msg_send![window, contentView];
+        let frame: NSRect = msg_send![view, frame];
+        at.x >= 0.0 && at.y >= 0.0 && at.x <= frame.size.width && at.y <= frame.size.height
+    }
 }
 
 /// `BAREMETAL_TRACE_PASSES_KEY=1`, read once.
@@ -515,12 +743,23 @@ unsafe fn poll_controller() {
 }
 
 const FPS_REFRESH_SECONDS: f64 = 0.5;
+const HOST_STATS_REFRESH: Duration = Duration::from_secs(1);
 
 /// One sample of game presents for both the window title and the HUD.
 struct FrameSample {
     /// Unavailable until the game has issued its first present.
     fps: Option<f64>,
     worst_ms: f64,
+}
+
+impl FrameSample {
+    fn average_ms(&self) -> f64 {
+        self.fps.filter(|&fps| fps > 0.0).map_or(f64::NAN, |fps| 1000.0 / fps)
+    }
+
+    fn reported_worst_ms(&self) -> f64 {
+        if self.worst_ms > 0.0 { self.worst_ms } else { f64::NAN }
+    }
 }
 
 #[derive(Default)]
@@ -541,21 +780,76 @@ impl FrameStats {
     }
 }
 
-/// "baremetal  |  Series S (41d6563)  |  2.9 fps  |  345.0 ms avg  |  610.0 ms worst"
-/// (no frame times before the first frame).
+/// Keep this layout in sync with BMHostStats in stats_hud.m.
+#[repr(C)]
+struct HostStats {
+    footprint_gb: f64,
+    gpu_memory_gb: f64,
+    cpu_percent: f64,
+    gpu_percent: f64,
+}
+
+impl HostStats {
+    const UNAVAILABLE: Self = Self {
+        footprint_gb: f64::NAN,
+        gpu_memory_gb: f64::NAN,
+        cpu_percent: f64::NAN,
+        gpu_percent: f64::NAN,
+    };
+}
+
+fn live_title(frame: Option<&FrameSample>, host: &HostStats, prewarm: Option<&str>) -> String {
+    title_text_for(
+        app_display_name(),
+        env!("BAREMETAL_GIT_COMMIT"),
+        env!("BAREMETAL_GIT_BRANCH"),
+        baremetal_hle::console::current(),
+        frame,
+        host,
+        prewarm,
+    )
+}
+
 fn title_text_for(
-    console: baremetal_hle::console::Console,
+    name: &str,
     commit: &str,
-    fps: f64,
-    worst_ms: f64,
+    branch: &str,
+    console: baremetal_hle::console::Console,
+    frame: Option<&FrameSample>,
+    host: &HostStats,
+    prewarm: Option<&str>,
 ) -> String {
-    let prefix = window_prefix(console, commit);
-    if fps == 0.0 {
-        return format!("{prefix}  |  0 fps");
-    }
+    use baremetal_hle::console::Console;
+    let model = match console {
+        Console::SeriesX => "Series X",
+        Console::SeriesS => "Series S",
+    };
+    let fps = frame.and_then(|sample| sample.fps).unwrap_or(f64::NAN);
+    let avg_ms = frame.map_or(f64::NAN, FrameSample::average_ms);
+    let worst_ms = frame.map_or(f64::NAN, FrameSample::reported_worst_ms);
+    let metric = |value: f64, precision: usize, suffix: &str| {
+        if value.is_finite() {
+            format!("{value:.precision$}{suffix}")
+        } else {
+            "—".to_owned()
+        }
+    };
+    let activity = prewarm
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{} fps", metric(fps, 1, "")));
+    let branch_suffix = if branch == "main" { String::new() } else { format!(" ({branch})") };
+    let gpu_memory = if prewarm.is_some() {
+        String::new()
+    } else {
+        format!(" (GPU {})", metric(host.gpu_memory_gb, 1, ""))
+    };
     format!(
-        "{prefix}  |  {fps:.1} fps  |  {:.1} ms avg  |  {worst_ms:.1} ms worst",
-        1000.0 / fps
+        "{name} | {commit}{branch_suffix} | {model} | {activity} | {} avg / {} worst | Mem {}{gpu_memory} | CPU {} / GPU {}",
+        metric(avg_ms, 1, " ms"),
+        metric(worst_ms, 1, " ms"),
+        metric(host.footprint_gb, 1, " GB"),
+        metric(host.cpu_percent, 0, "%"),
+        metric(host.gpu_percent, 0, "%"),
     )
 }
 
@@ -570,23 +864,16 @@ struct Bar {
 impl Bar {
     /// The bar's layers, added to `layer`.
     unsafe fn new(layer: &AnyObject) -> Bar {
-        // SAFETY: Core Animation classes and setters; each color is retained by the layer it is
-        // set on before ours is released.
+        // SAFETY: Core Animation classes and setters, on the window thread.
         unsafe {
-            let colored = |grey: f64| -> Retained<AnyObject> {
+            let rounded_layer = || -> Retained<AnyObject> {
                 let l: Retained<AnyObject> = msg_send![class!(CALayer), layer];
-                let color = CGColorCreateSRGB(grey, grey, grey, 1.0);
-                let _: () = msg_send![&*l, setBackgroundColor: color];
-                CGColorRelease(color);
                 let _: () = msg_send![&*l, setCornerRadius: 4.0f64];
                 let _: () = msg_send![layer, addSublayer: &*l];
                 l
             };
-            let (track, fill) = (colored(0.25), colored(0.9));
+            let (track, fill) = (rounded_layer(), rounded_layer());
             let text: Retained<AnyObject> = msg_send![class!(CATextLayer), layer];
-            let white = CGColorCreateSRGB(0.9, 0.9, 0.9, 1.0);
-            let _: () = msg_send![&*text, setForegroundColor: white];
-            CGColorRelease(white);
             let _: () = msg_send![&*text, setFontSize: 28.0f64];
             let _: () = msg_send![&*text, setAlignmentMode: &*NSString::from_str("center")];
             let _: () = msg_send![&*text, setContentsScale: 2.0f64];
@@ -596,7 +883,15 @@ impl Bar {
     }
 
     /// Shows `text` over a bar `fraction` full, in the middle of `layer`.
-    unsafe fn show(&self, layer: &AnyObject, text: &str, fraction: f64) {
+    unsafe fn show(&self, layer: &AnyObject, appearance: &AnyObject, text: &str, fraction: f64) {
+        unsafe extern "C" {
+            fn bm_prewarm_colors(
+                appearance: *const AnyObject,
+                track: *const AnyObject,
+                fill: *const AnyObject,
+                text: *const AnyObject,
+            );
+        }
         // SAFETY: as in `new`.
         unsafe {
             let bounds: NSRect = msg_send![layer, bounds];
@@ -604,6 +899,8 @@ impl Bar {
             let rect = |x: f64, y: f64, width: f64, height: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
             let _: () = msg_send![class!(CATransaction), begin];
             let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
+            // CGColors are snapshots. Resolve them under the view's current appearance on update.
+            bm_prewarm_colors(appearance, &*self.track, &*self.fill, &*self.text);
             let _: () = msg_send![&*self.track, setFrame: rect(w * 0.25, h * 0.45, w * 0.5, 8.0)];
             let _: () = msg_send![&*self.fill, setFrame: rect(w * 0.25, h * 0.45, w * 0.5 * fraction.clamp(0.0, 1.0), 8.0)];
             let _: () = msg_send![&*self.text, setFrame: rect(0.0, h * 0.45 + 24.0, w, 40.0)];
@@ -659,6 +956,15 @@ fn enabled(value: &str) -> bool {
     value == "1"
 }
 
+// Match LauncherSettings.preferencePath so both sides use the same settings directory.
+fn settings_hud_path(hud_path: Option<PathBuf>, icon_path: Option<PathBuf>) -> Option<PathBuf> {
+    hud_path.filter(|path| !path.as_os_str().is_empty()).or_else(|| {
+        icon_path
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| path.with_file_name("StatsHUD"))
+    })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 #[repr(i32)]
 // Keep the ordering in sync with the positions accepted by bm_stats_set_position.
@@ -684,10 +990,17 @@ unsafe extern "C" {
     fn bm_settings_take_hud_change() -> std::ffi::c_int;
     fn bm_settings_take_hud_minimal_change() -> std::ffi::c_int;
     fn bm_settings_set_hud_state(visible: std::ffi::c_int);
+    fn bm_settings_take_frame_time_change() -> std::ffi::c_int;
+    fn bm_settings_set_frame_time_state(visible: std::ffi::c_int);
+    fn bm_settings_take_silent_mode_change() -> std::ffi::c_int;
+    fn bm_settings_set_silent_mode_state(enabled: std::ffi::c_int, can_change: std::ffi::c_int);
     fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
-    fn bm_stats_update(view: *mut AnyObject, fps: f64);
+    fn bm_stats_sample_host(layer: *mut AnyObject, stats: *mut HostStats);
+    fn bm_stats_update(view: *mut AnyObject, fps: f64, host: *const HostStats);
     fn bm_stats_set_minimal(view: *mut AnyObject, minimal: std::ffi::c_int);
     fn bm_stats_set_position(view: *mut AnyObject, corner: std::ffi::c_int);
+    fn bm_frame_time_attach(window: *const AnyObject) -> *mut AnyObject;
+    fn bm_frame_time_update(view: *mut AnyObject, average_ms: f64, worst_ms: f64);
     fn bm_startup_loading_attach(window: *const AnyObject) -> *mut AnyObject;
     fn bm_startup_loading_set_hidden(view: *mut AnyObject, hidden: std::ffi::c_int);
 }
@@ -722,23 +1035,44 @@ unsafe fn set_hud_visible(
     }
 }
 
+unsafe fn set_frame_time_visible(
+    window: &AnyObject,
+    overlay: &mut Option<NonNull<AnyObject>>,
+    visible: bool,
+) {
+    // SAFETY: AppKit calls on the main thread with the live window and its retained overlay.
+    unsafe {
+        if visible && overlay.is_none() {
+            *overlay = NonNull::new(bm_frame_time_attach(window));
+        }
+        if let Some(view) = overlay {
+            let _: () = msg_send![view.as_ptr(), setHidden: Bool::new(!visible)];
+        }
+        bm_settings_set_frame_time_state(i32::from(visible));
+    }
+}
+
 /// Runs the loop until `finished`, or the window is gone.
 unsafe fn event_loop(
     window: &AnyObject,
     mut engagement_menu: Option<(usize, baremetal_game::EngagementMenu)>,
     mut frame_preference: SavedPreference<bool>,
+    hud_path: Option<PathBuf>,
+    mut silent_preference: SavedPreference<bool>,
+    mute_override: Option<bool>,
     finished: impl Fn() -> bool,
 ) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
     let mut stats = FrameStats::default();
     // SAFETY: the window's content view hosts our layer (`open`).
-    let layer: *mut AnyObject = unsafe {
+    let (view, layer): (*mut AnyObject, *mut AnyObject) = unsafe {
         let view: *mut AnyObject = msg_send![window, contentView];
-        msg_send![view, layer]
+        (view, msg_send![view, layer])
     };
     let now = Instant::now();
+    let mut host_stats = HostStats::UNAVAILABLE;
+    let mut next_host_sample = now;
     let mut next_menu_check = now;
-    let hud_path = std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH").map(PathBuf::from);
     let mut minimal_preference = SavedPreference::new(
         hud_path.as_ref().map(|path| path.with_file_name("StatsHUDMinimal")),
         now,
@@ -749,14 +1083,27 @@ unsafe fn event_loop(
         now,
         HudCorner::from_preference,
     );
+    let mut frame_time_preference = SavedPreference::new(
+        hud_path.as_ref().map(|path| path.with_file_name("FrameTimeHUD")),
+        now,
+        enabled,
+    );
     let mut hud_preference = SavedPreference::new(hud_path, now, enabled);
     let mut hud_visible =
         baremetal_core::env_flag(baremetal_core::switches::STATS_HUD.name, hud_preference.saved);
     let mut hud_minimal = minimal_preference.saved;
     let mut hud_corner = corner_preference.saved;
     let mut hud = None;
+    let mut frame_time_overlay = None;
+    let mut frame_time_visible = frame_time_preference.saved;
     // SAFETY: the live window and its retained content view own the HUD throughout this loop.
     unsafe { set_hud_visible(window, &mut hud, hud_visible, hud_minimal, hud_corner) };
+    // SAFETY: the window owns the overlay for the same lifetime as the stats HUD.
+    unsafe { set_frame_time_visible(window, &mut frame_time_overlay, frame_time_visible) };
+    let mut silent_mode = mute_override.unwrap_or(silent_preference.saved);
+    let can_change_mute = mute_override.is_none();
+    // SAFETY: the menu receives its initial checkmark on the AppKit thread.
+    unsafe { bm_settings_set_silent_mode_state(i32::from(silent_mode), i32::from(can_change_mute)) };
     // SAFETY: AppKit owns the indicator as a subview of the game's window.
     let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
@@ -775,7 +1122,12 @@ unsafe fn event_loop(
                     dequeue: Bool::YES
                 ];
                 let game_is_key: Bool = msg_send![window, isKeyWindow];
-                if !event.is_null() && (!game_is_key.as_bool() || !key_event(event)) {
+                let app_is_active: Bool = msg_send![app, isActive];
+                if !event.is_null()
+                    && (!game_is_key.as_bool() || !app_is_active.as_bool()
+                        || !(key_event(event, |on| set_capture(window, on))
+                            || mouse_event(window, event)))
+                {
                     let _: () = msg_send![app, sendEvent: event];
                 }
                 let now = Instant::now();
@@ -793,15 +1145,47 @@ unsafe fn event_loop(
                     hud_corner = corner;
                     set_hud_visible(window, &mut hud, visible, minimal, corner);
                 }
-                let sample = stats.sample(now, baremetal_gpu::native::frame_stats);
-                if let (true, Some(view), Some(sample)) = (hud_visible, hud, &sample) {
-                    bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0));
+                let frame_time_change = hud_setting_change(bm_settings_take_frame_time_change());
+                if let Some(visible) = frame_time_preference.change(now, frame_time_change)
+                    && visible != frame_time_visible
+                {
+                    frame_time_visible = visible;
+                    set_frame_time_visible(window, &mut frame_time_overlay, visible);
+                }
+                let silent_change = hud_setting_change(bm_settings_take_silent_mode_change());
+                if can_change_mute
+                    && let Some(enabled) = silent_preference.change(now, silent_change)
+                    && enabled != silent_mode
+                {
+                    silent_mode = enabled;
+                    baremetal_hle::posix::set_windowed_mute(enabled);
+                    bm_settings_set_silent_mode_state(i32::from(enabled), 1);
+                }
+                let prewarm = crate::warm::PROGRESS.shown();
+                if let Some(sample) = stats.sample(now, baremetal_gpu::native::frame_stats) {
+                    let host_update = if now >= next_host_sample {
+                        bm_stats_sample_host(layer, &mut host_stats);
+                        next_host_sample = now + HOST_STATS_REFRESH;
+                        &raw const host_stats
+                    } else {
+                        std::ptr::null()
+                    };
+                    if let (true, Some(view)) = (hud_visible, hud) {
+                        bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0), host_update);
+                    }
+                    if let (true, Some(view)) = (frame_time_visible, frame_time_overlay) {
+                        bm_frame_time_update(view.as_ptr(), sample.average_ms(), sample.reported_worst_ms());
+                    }
+                    let title = live_title(Some(&sample), &host_stats, prewarm.as_ref().map(|(text, _)| text.as_str()));
+                    let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
                 }
                 let key: Bool = msg_send![window, isKeyWindow];
-                if !key.as_bool() {
+                let active: Bool = msg_send![app, isActive];
+                if !key.as_bool() || !active.as_bool() {
                     // A key-up or release sent to another window never reaches us.
                     baremetal_hle::modules::gameinput::release_live_keys();
                     baremetal_hle::modules::gameinput::release_live_pad();
+                    set_capture(window, false);
                 } else {
                     poll_controller();
                 }
@@ -811,7 +1195,6 @@ unsafe fn event_loop(
                 // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
                 let occlusion: usize = msg_send![window, occlusionState];
                 baremetal_gpu::set_window_hidden(minimized.as_bool() || occlusion & 2 == 0);
-                let prewarm = crate::warm::PROGRESS.shown();
                 if let Some(indicator) = startup_loading {
                     if now >= next_menu_check
                         && prewarm.is_none()
@@ -843,8 +1226,8 @@ unsafe fn event_loop(
                     (Some((text, fraction)), Some(layer)) => {
                         if bar.as_ref().is_none_or(|b| b.1.elapsed().as_millis() >= 100) {
                             let b = bar.take().map_or_else(|| Bar::new(layer), |b| b.0);
-                            b.show(layer, &text, fraction);
-                            let _: () = msg_send![window, setTitle: &*NSString::from_str(&format!("baremetal  |  {text}"))];
+                            let appearance: Retained<AnyObject> = msg_send![view, effectiveAppearance];
+                            b.show(layer, &appearance, &text, fraction);
                             bar = Some((b, std::time::Instant::now()));
                         }
                     }
@@ -852,21 +1235,14 @@ unsafe fn event_loop(
                         if let Some((b, _)) = bar.take() {
                             b.remove();
                         }
-                        if let Some(sample) = sample {
-                            let title = title_text_for(
-                                baremetal_hle::console::current(),
-                                env!("BAREMETAL_GIT_COMMIT"),
-                                sample.fps.unwrap_or(0.0),
-                                sample.worst_ms,
-                            );
-                            let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
-                        }
                     }
                 }
                 (shown.as_bool() || minimized.as_bool()) && !finished()
             }
         });
         if !go_on {
+            // SAFETY: AppKit calls on the main thread.
+            unsafe { set_capture(window, false) };
             baremetal_hle::modules::gameinput::release_live_keys();
             baremetal_hle::modules::gameinput::release_live_pad();
             // SAFETY: as above.
@@ -891,13 +1267,31 @@ mod tests {
         use objc2::rc::Retained;
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send};
+        use objc2_foundation::NSString;
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGColorGetComponents(color: *const super::CGColor) -> *const f64;
+        }
         // SAFETY: Core Animation calls on a layer of our own.
         unsafe {
             let layer: Retained<AnyObject> = msg_send![class!(CALayer), layer];
             let rect = objc2_foundation::NSRect::new(objc2_foundation::NSPoint::new(0.0, 0.0), objc2_foundation::NSSize::new(1920.0, 1080.0));
             let _: () = msg_send![&*layer, setFrame: rect];
             let bar = super::Bar::new(&layer);
-            bar.show(&layer, "Preparing shaders: 1 / 4", 0.25);
+            let appearance = |name| -> Retained<AnyObject> {
+                msg_send![class!(NSAppearance), appearanceNamed: &*NSString::from_str(name)]
+            };
+            let foreground = || {
+                let color: *const super::CGColor = msg_send![&*bar.text, foregroundColor];
+                assert!(!color.is_null());
+                *CGColorGetComponents(color)
+            };
+            let aqua = appearance("NSAppearanceNameAqua");
+            let dark = appearance("NSAppearanceNameDarkAqua");
+            bar.show(&layer, &aqua, "Preparing shaders: 1 / 4", 0.25);
+            assert!(foreground() < 0.25, "dark text on the light background");
+            bar.show(&layer, &dark, "Preparing shaders: 1 / 4", 0.25);
+            assert!(foreground() > 0.75, "light text on the dark background");
             let fill: objc2_foundation::NSRect = msg_send![&*bar.fill, frame];
             assert_eq!((fill.origin.x, fill.size.width), (480.0, 240.0));
             let count = |l: &AnyObject| -> usize {
@@ -911,20 +1305,44 @@ mod tests {
     }
 
     #[test]
-    fn title_shows_console_commit_fps_and_frame_times() {
+    fn title_shows_build_console_and_live_stats() {
         use baremetal_hle::console::Console;
+        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
+        let host = HostStats { footprint_gb: 12.3, gpu_memory_gb: 4.6, cpu_percent: 31.0, gpu_percent: 72.0 };
+        let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, Some(&frame), &host, None);
+        assert_eq!(title.split(" | ").nth(1), Some("41d6563"));
         assert_eq!(
-            super::title_text_for(Console::SeriesS, "41d6563", 30.0, 50.0),
-            "baremetal  |  Series S (41d6563)  |  30.0 fps  |  33.3 ms avg  |  50.0 ms worst"
+            title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&frame), &host, None),
+            "baremetal | 41d6563 (feat/hud) | Series S | 30.0 fps | 33.3 ms avg / 50.0 ms worst | Mem 12.3 GB (GPU 4.6) | CPU 31% / GPU 72%"
         );
         assert_eq!(
-            super::title_text_for(Console::SeriesX, "41d6563", 0.0, 0.0),
-            "baremetal  |  Series X (41d6563)  |  0 fps"
+            title_text_for("baremetal", "unknown", "detached", Console::SeriesX, None, &HostStats::UNAVAILABLE, None),
+            "baremetal | unknown (detached) | Series X | — fps | — avg / — worst | Mem — (GPU —) | CPU — / GPU —"
         );
+        let missing_gpu = HostStats { footprint_gb: 12.3, ..HostStats::UNAVAILABLE };
+        let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, None, &missing_gpu, None);
+        assert_eq!(title.split(" | ").nth(5), Some("Mem 12.3 GB (GPU —)"));
+        let stalled = FrameSample { fps: Some(0.0), worst_ms: 0.0 };
         assert_eq!(
-            super::title_text_for(Console::SeriesS, "unknown", 0.0, 0.0),
-            "baremetal  |  Series S  |  0 fps"
+            title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&stalled), &host, None),
+            "baremetal | 41d6563 (feat/hud) | Series S | 0.0 fps | — avg / — worst | Mem 12.3 GB (GPU 4.6) | CPU 31% / GPU 72%"
         );
+    }
+
+    #[test]
+    fn title_replaces_fps_with_prewarm_progress() {
+        use baremetal_hle::console::Console;
+        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
+        let host = HostStats { footprint_gb: 12.3, gpu_memory_gb: 4.6, ..HostStats::UNAVAILABLE };
+        for progress in ["Preparing shaders: 1 / 4", "Compiling compute pipelines: 1 / 2"] {
+            let title = title_text_for(
+                "baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&frame),
+                &host, Some(progress),
+            );
+            assert_eq!(title.split(" | ").nth(3), Some(progress));
+            assert!(title.contains("33.3 ms avg / 50.0 ms worst"));
+            assert_eq!(title.split(" | ").nth(5), Some("Mem 12.3 GB"));
+        }
     }
 
     use super::*;
@@ -943,6 +1361,16 @@ mod tests {
         assert_eq!(playing.worst_ms, 38.0);
         assert_eq!(stats.sample(at(1500), || (15, 0.0)).unwrap().fps, Some(0.0));
         assert_eq!(stats.sample(at(2500), || (37, 50.0)).unwrap().fps, Some(22.0));
+    }
+
+    #[test]
+    fn hud_settings_prefer_the_explicit_path_and_fall_back_to_the_icon_directory() {
+        let icon = PathBuf::from("settings/AppIcon.icns");
+        let explicit = PathBuf::from("other/CustomHUD");
+        assert_eq!(settings_hud_path(Some(explicit.clone()), Some(icon.clone())), Some(explicit));
+        assert_eq!(settings_hud_path(None, Some(icon.clone())), Some(PathBuf::from("settings/StatsHUD")));
+        assert_eq!(settings_hud_path(Some(PathBuf::new()), Some(icon)), Some(PathBuf::from("settings/StatsHUD")));
+        assert_eq!(settings_hud_path(None, None), None);
     }
 
     #[test]
@@ -1009,33 +1437,42 @@ mod tests {
                 }
             };
 
+            let capture = std::cell::Cell::new(None);
+            // SAFETY: this test only passes events constructed by AppKit.
+            let handle_key = |event| unsafe { key_event(event, |on| capture.set(Some(on))) };
+
             // Gameplay key-down (Return = 36 -> 0x0D) is consumed (returns true).
             let ret_down = make_key(10, 0, 36);
             assert!(!ret_down.is_null());
-            // SAFETY: real NSEvent just constructed.
-            assert!(unsafe { key_event(ret_down) });
+            assert!(handle_key(ret_down));
             assert!(baremetal_hle::modules::gameinput::is_live_key_down(0x0D));
 
             // Key-up releases it.
             let ret_up = make_key(11, 0, 36);
-            // SAFETY: real NSEvent just constructed.
-            assert!(unsafe { key_event(ret_up) });
+            assert!(handle_key(ret_up));
             assert!(!baremetal_hle::modules::gameinput::is_live_key_down(0x0D));
 
             // Cmd+Q (code 12, Command = 1 << 20) is left to AppKit (returns false).
             let cmd_q = make_key(10, 1 << 20, 12);
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(cmd_q) });
+            assert!(!handle_key(cmd_q));
             assert!(!baremetal_hle::modules::gameinput::is_live_key_down(b'Q'));
+            assert_eq!(capture.get(), None);
+
+            // Escape releases capture and stays a gameplay key.
+            assert!(handle_key(make_key(10, 0, 53)));
+            assert_eq!(capture.replace(None), Some(false));
+            assert!(baremetal_hle::modules::gameinput::is_live_key_down(0x1B));
+
+            // Cmd+Tab releases capture and goes on to AppKit.
+            assert!(!handle_key(make_key(10, 1 << 20, 48)));
+            assert_eq!(capture.replace(None), Some(false));
 
             // FlagsChanged for Left Shift (0x38 -> 0xA0) down then up.
             let shift_down = make_key(12, 1 << 17, 0x38);
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(shift_down) });
+            assert!(!handle_key(shift_down));
             assert!(baremetal_hle::modules::gameinput::is_live_key_down(0xA0));
             let shift_up = make_key(12, 0, 0x38);
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(shift_up) });
+            assert!(!handle_key(shift_up));
             assert!(!baremetal_hle::modules::gameinput::is_live_key_down(0xA0));
 
             // Non-key event (NSApplicationDefined = 15) must not raise on keyCode.
@@ -1055,8 +1492,8 @@ mod tests {
                 ]
             };
             assert!(!other.is_null());
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(other) });
+            assert!(!handle_key(other));
+            assert_eq!(capture.get(), None);
 
             baremetal_hle::modules::gameinput::release_live_keys();
         });

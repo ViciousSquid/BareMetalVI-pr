@@ -177,10 +177,20 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
 mod tests {
     use super::*;
 
+    use baremetal_pe::MACHINE_AMD64;
+
+    // Reuse the parser's PE fixture so both crates test the same import layout.
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../baremetal-pe/tests/fixtures/image.rs"
+    ));
+
     #[test]
-    #[cfg_attr(not(windows), ignore = "reads its own test binary as a PE file")]
-    fn patches_own_test_binary() {
-        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    fn patches_a_pe_executable() {
+        check_patched_executable(test_executable());
+    }
+
+    fn check_patched_executable(original: Vec<u8>) {
         let prepared = prepare(&original).unwrap();
         assert!(!prepared.info.is_dll(), "info describes the original");
         assert!(prepared.info.import_count() > 0);
@@ -206,12 +216,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "reads its own test binary as a PE file")]
     fn keeps_iat_slots_when_import_size_excludes_the_terminator() {
-        let mut original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let mut original = test_executable();
         let info = ImageInfo::parse(&original).unwrap();
         let directory = layout::data_directory_offset(&original, dir::IMPORT).unwrap();
-        // This linker layout counts the descriptors for real modules only.
+        // Set the fixture's directory size to exclude the null descriptor.
         let descriptor_bytes = u32::try_from(info.imports.len()).unwrap() * IMPORT_DESCRIPTOR_SIZE;
         write_u32(&mut original, directory + 4, descriptor_bytes).unwrap();
         let prepared = prepare(&original).unwrap();
@@ -243,42 +252,9 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_assigns_static_tls_to_a_prepared_dll() {
-        // Model a title DLL using our own linked image. Loading a DLL leaves
-        // its assigned index intact; the executable-specific redirect resets it.
-        let mut original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-        let flags =
-            layout::file_header_offset(&original).unwrap() + layout::FILE_HEADER_CHARACTERISTICS;
-        let characteristics =
-            ImageInfo::parse(&original).unwrap().characteristics | file_flags::DLL;
-        write_u16(&mut original, flags, characteristics).unwrap();
-        let prepared = prepare(&original).unwrap();
-        let info = &prepared.info;
-        let tls = info.tls.as_ref().expect("the test binary uses static TLS");
-        let directory = info.rva_to_file_offset(tls.directory_rva).unwrap() as usize;
-        let index_va = layout::read_u64(&original, directory + 16).unwrap();
-        let index_rva = index_va.checked_sub(info.image_base).unwrap();
-        assert!(index_rva + 4 <= u64::from(info.size_of_image));
-
-        let folder = tempfile::tempdir().unwrap();
-        let image = crate::load(&prepared, folder.path()).unwrap();
-        // SAFETY: the mapped test image contains the checked DWORD above.
-        let assigned =
-            unsafe { ((image.base() + index_rva as usize) as *const u32).read_unaligned() };
-        // SAFETY: the prepared DLL has never been attached or given to a caller.
-        unsafe { image.unload() };
-        assert_ne!(
-            assigned, 0,
-            "the process executable already owns TLS slot zero"
-        );
-    }
-
-    #[test]
-    #[cfg_attr(not(windows), ignore = "reads its own test binary as a PE file")]
     fn file_name_is_stable_per_build() {
-        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let original = test_executable();
         let a = prepare(&original).unwrap();
         let b = prepare(&original).unwrap();
         assert_eq!(a.file_name(), b.file_name());

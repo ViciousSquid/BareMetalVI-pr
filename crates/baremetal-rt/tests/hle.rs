@@ -92,7 +92,7 @@ fn build() -> (Vec<u8>, PathBuf) {
 fn lifted_code_calls_the_real_hle_on_arm64() {
     let (pe, dylib) = build();
 
-    // The imports as the Rosetta host's binder resolves them, with their derived signatures.
+    // The imports as the host's binder resolves them, with their derived signatures.
     let image = Image::parse(&pe).unwrap();
     let resolver = HleResolver::new(HostPolicy::default());
     let (imports, missing) = arm64::rt_imports(&resolver, &image.info.imports);

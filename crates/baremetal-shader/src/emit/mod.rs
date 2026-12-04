@@ -221,7 +221,10 @@ mod bitcode;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 #[cfg(test)]
+mod builder_tests;
+#[cfg(test)]
 mod bvh_no_hit_tests;
+mod bvh_visibility;
 mod container;
 pub(crate) use container::{SigElement as TestSigElement, signature as test_signature};
 #[cfg(test)]
@@ -277,6 +280,7 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod wave;
+mod water_tile_lighting;
 #[cfg(test)]
 mod wave32_tests;
 #[cfg(test)]
@@ -336,18 +340,23 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_DEBUG_VS_PARAM",
     "BAREMETAL_DEBUG_VS_POS",
     "BAREMETAL_DEBUG_VS_TRI",
-    "BAREMETAL_NO_LOCKSTEP",
     "BAREMETAL_NO_CONSOLE_FLOW",
     "BAREMETAL_NO_ORDERED_ATOMICS",
     "BAREMETAL_EXPORT_INTERLEAVED",
     "BAREMETAL_STALE_JOINS",
+    "BAREMETAL_SHADER_OPT",
+    "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
+    "BAREMETAL_PROVE_MESH_SPILL_COPIES",
+    "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
 /// list's order; empty when none is. Read once per process.
 pub fn translation_switches() -> &'static str {
     static SET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SET.get_or_init(|| switches_from(|name| std::env::var_os(name)))
+    // Unset `SHADER_OPT` keys as its default, as when `main` put the default in the environment.
+    let opt = &baremetal_core::switches::SHADER_OPT;
+    SET.get_or_init(|| switches_from(|name| std::env::var_os(name).or_else(|| (name == opt.name).then(|| opt.default.into()))))
 }
 
 /// [`translation_switches`] from `get` instead of the environment. Pure, for
@@ -456,6 +465,12 @@ pub const ROOT_VIEW_OFFSET: u32 = 4;
 /// there ([`Options::thread_counts`]).
 pub const DISPATCH_THREADS: u8 = u8::MAX;
 
+/// [`UserData::slot`] for the four coverage bits of the draw's 2×2 pixel quad.
+pub const QUAD_SAMPLE_MASK: u8 = u8::MAX - 1;
+
+/// [`UserData::slot`] for the host frame interval as f32 seconds.
+pub const FRAME_SECONDS: u8 = u8::MAX - 2;
+
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
@@ -510,6 +525,20 @@ impl BarrierFence {
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
+    /// Use the native heap's W range metadata for 3D unordered views.
+    pub volume_uav_range: bool,
+    /// Guard console LDS reads, writes and atomics against the declared LDS allocation.
+    pub lds_bounds: bool,
+    /// Let thread zero run recognized constant LDS initializers independently of EXEC.
+    pub lds_first_init: bool,
+    /// Retry split-wave compute loops with host-wave-uniform mask branches.
+    pub wide_loop_exits: bool,
+    /// Apply the scoped water tile allocation and writer workarounds.
+    pub water_tile_lighting: bool,
+    /// Translated pixel shaders read and apply the draw's quad sample mask.
+    pub quad_sample_mask: bool,
+    /// Replace a static pixel CBV dword with the host frame interval.
+    pub frame_seconds_at: Option<u32>,
     /// Disable the acyclic multi-console-wave if-conversion fallback (round 1).
     /// Kept in Options so a cached success cannot bypass the refusal switch.
     pub no_if_convert: bool,
@@ -522,6 +551,15 @@ pub struct Options {
     /// Return misses from BVH node tests without reading node memory. Hosts that suppress
     /// the builder must enable this too; ordinary translation keeps full intersection tests.
     pub bvh_no_hit: bool,
+    /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
+    pub shadow_occlusion: bool,
+    /// The ray-tracing structure builder's atomics and coherent loads run between global
+    /// memory fences (`lower::builder`; the fence half of bulbulogludemir's VIctory-Metal port,
+    /// #422). Each `buffer_atomic*` and `global_atomic*` stands between two fences and each
+    /// coherent (`glc`/`dlc`) load follows one, so a group cannot read what another group has
+    /// not yet made visible (#920). The native host sets it for the builder's own programs
+    /// whenever the builder runs (`BAREMETAL_BVH_BUILDER=1`, #920); part of the cache key.
+    pub builder_fenced: bool,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
@@ -546,6 +584,8 @@ pub struct Options {
     /// memory (module notes, "Wave64 on a 32-lane host"). Implies
     /// [`Self::narrow_waves`]. Off for D3D12.
     pub wave32_host: bool,
+    /// Let each host half of the two particle light atlas programs reduce its own light set.
+    pub particle_local_waves: bool,
     /// Lockstep (`lockstep.rs`) also for compute groups of several console waves, in the paired
     /// form: each host thread runs two console lanes (n and n + 32), so a console wave is one host
     /// wave and the group's barriers fall as on the console, with no wait between host waves
@@ -559,6 +599,11 @@ pub struct Options {
     /// pages it writes. Memory no view holds reads 0 and its writes are dropped, unrecorded,
     /// if the host's null view is bounds-checked. Off for D3D12.
     pub zero_copy_memory: bool,
+    /// 16-bit float multiply-adds (`v_fma_f16`, `v_fmac_f16`, `v_mad_f16`, `v_mac_f16`) run as one
+    /// native `half` multiply-add, rounded once as the console's fused one is, instead of in f32
+    /// and narrowed to a half (#708). The module then declares native 16-bit types. Off by
+    /// default; the native host sets it from `BAREMETAL_NATIVE_F16=1`.
+    pub native_f16: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a
     /// rectangle), or when the program reads `SV_VertexID` directly its body runs for console
@@ -714,13 +759,44 @@ fn pixel_input_reads(dxil: &[u8]) -> Result<lower::KeptOutputs, ShaderError> {
     Ok(reads)
 }
 
+const UNMADE_MASK_JOIN: &str = "a lane-mask join of an untracked mask: a value the translation could not make";
+
+struct EmitFailure {
+    error: ShaderError,
+    unmade_mask_join: bool,
+}
+
+impl From<ShaderError> for EmitFailure {
+    fn from(error: ShaderError) -> Self {
+        let unmade_mask_join = is_unmade_mask_join(&error);
+        Self { error, unmade_mask_join }
+    }
+}
+
+fn is_unmade_mask_join(error: &ShaderError) -> bool {
+    matches!(error, ShaderError::Unsupported { what: UNMADE_MASK_JOIN, .. })
+}
+
+fn prove_mesh_spill_copies() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PROVE_MESH_SPILL_COPIES.get() {
+        return on;
+    }
+    baremetal_core::env_flag("BAREMETAL_PROVE_MESH_SPILL_COPIES", true)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROVE_MESH_SPILL_COPIES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptOutputs>, stage: Option<HwStage>, fit: MeshFit) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             stage.map_or(matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms), |want| p.stage == want)
@@ -729,6 +805,9 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    if options.wave32_host && options.water_tile_lighting {
+        water_tile_lighting::rewrite(&c.digest, &mut native);
+    }
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (p, st) = crate::range::build_with_thread_counts(
@@ -740,12 +819,42 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
     let guessed = graphics::is_guessed(&c);
     let computed_buffers =
         (guessed || native.stage == HwStage::Cs) && options.zero_copy_memory;
-    let res = resource::track_graphics(
-        &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
-    )?;
-    let io = io::raise_graphics(&p, &native, guessed)?;
-    let st = st?;
-    emit_kept(&c, &native, &p, &st, &io, &res, options, keep, fit)
+    let emit = |st: Result<structure::Structured, ShaderError>| -> Result<HostShader, EmitFailure> {
+        let res = resource::track_graphics(
+            &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
+        )?;
+        let io = io::raise_graphics(&p, &native, guessed)?;
+        emit_kept(&c, &native, &p, &st?, &io, &res, options, keep, fit)
+    };
+    let result = emit(st);
+    if native.stage == HwStage::Ms
+        && native.wave64
+        && result.as_ref().is_err_and(|failure| failure.unmade_mask_join)
+        && prove_mesh_spill_copies()
+    {
+        return emit(structure::structure_spill_copies(&p)).or(result).map_err(|failure| failure.error);
+    }
+    result.map_err(|failure| failure.error)
+}
+
+/// The atlas kernels take the min/max of their lanes' grid cells, OR their
+/// light masks, and shade only each lane's own set. The two kernels share
+/// the same group size and have no LDS. Pin the code so unrelated kernels
+/// keep their cross-half exchanges.
+fn is_particle_light_atlas(native: &NativeProgram) -> bool {
+    if !matches!(&native.io, crate::native::StageIo::Cs(cs)
+        if native.wave64 && cs.threads == [64, 1, 1] && cs.lds_bytes() == 0)
+    {
+        return false;
+    }
+    let expected = match native.code.len() {
+        27_584 => 0x8db0_3966_3694_a5cf_eb2d_e498_2372_9c5e,
+        25_984 => 0xc69c_8941_c025_21df_8bf4_007d_5180_47be,
+        28_992 => 0x2e57_1030_dd23_88ee_98b6_08eb_842e_c23c,
+        27_776 => 0xe27f_2422_8013_b730_a64a_4e94_ca26_9845,
+        _ => return false,
+    };
+    u128::from_be_bytes(container::md5(&native.code)) == expected
 }
 
 /// Emits a program whose earlier stages already ran, without write marks.
@@ -771,14 +880,45 @@ pub fn emit_with(
     res: &resource::Resources,
     options: Options,
 ) -> Result<HostShader, ShaderError> {
-    emit_kept(c, native, p, st, io, res, options, None, MeshFit::default())
+    emit_kept(c, native, p, st, io, res, options, None, MeshFit::default()).map_err(|failure| failure.error)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
-) -> Result<HostShader, ShaderError> {
+) -> Result<HostShader, EmitFailure> {
+    let local_atlas = options.particle_local_waves && options.wave32_host && is_particle_light_atlas(native);
+    let options = Options {
+        shadow_occlusion: options.bvh_no_hit
+            && options.shadow_occlusion
+            && native.stage == HwStage::Cs
+            && bvh_visibility::writes_occlusion(p, st),
+        particle_local_waves: false,
+        ..options
+    };
+    if local_atlas {
+        let local = Options { particle_local_waves: true, ..options };
+        if let Ok(shader) = emit_fast(c, native, p, st, io, res, local, keep, fit) {
+            return Ok(shader);
+        }
+    }
+    // `BAREMETAL_SHADER_OPT` bit 512 (`lower::lockstep_first`): one split console wave with LDS
+    // in lockstep where that writes fewer group barriers than the chain below (`paired_first`
+    // takes only groups of several waves, so the chain is `emit_retried`). Lockstep's guards and
+    // exchanges cost barriers of their own: of the 63 corpus programs whose output the rule
+    // changed, 15 had more in lockstep (#745). Equal or uncounted: the chain's, as before.
+    if lower::lockstep_first(native, p) && lockstep::fits(native, st, &options) {
+        let (lock, lock_barriers) = counting_barriers(|| lockstep::retry(c, native, p, io, res, options, false));
+        if let Ok(lock) = lock {
+            let (chain, chain_barriers) =
+                counting_barriers(|| emit_retried(c, native, p, st, io, res, options, keep, fit));
+            let wins = chain.is_ok() && lockstep_wins(lock_barriers, chain_barriers);
+            // The count of the program returned, for a caller counting around this one.
+            MADE_BARRIERS.set(if wins { lock_barriers } else { chain_barriers });
+            return if wins { Ok(lock) } else { chain };
+        }
+    }
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
         // Only the fast translation or the paired form itself is taken here, never the rest of
@@ -796,6 +936,27 @@ fn emit_kept(
         }
     }
     emit_retried(c, native, p, st, io, res, options, keep, fit)
+}
+
+thread_local! {
+    /// The group barriers (`dx.op.barrier` calls) written in the last program [`emit_fast`] made on
+    /// this thread; read through [`counting_barriers`].
+    static MADE_BARRIERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `emit`'s result and the group barriers of the program it returns: those of the last program
+/// [`emit_fast`] made during it (each way of the chain ends in `emit_fast`, and none makes a
+/// program it then drops), or `None` when it made none.
+fn counting_barriers<T, E>(emit: impl FnOnce() -> Result<T, E>) -> (Result<T, E>, Option<usize>) {
+    MADE_BARRIERS.set(None);
+    let r = emit();
+    (r, MADE_BARRIERS.take())
+}
+
+/// Bit 512's choice: lockstep's translation where both were counted and it writes strictly fewer
+/// group barriers than the chain's. Pure, for testing.
+fn lockstep_wins(lockstep: Option<usize>, chain: Option<usize>) -> bool {
+    matches!((lockstep, chain), (Some(l), Some(c)) if l < c)
 }
 
 /// Whether a program the communicating schedule may take (round 3: LDS, title barriers or
@@ -830,16 +991,38 @@ fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structu
 fn emit_retried(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
-) -> Result<HostShader, ShaderError> {
-    let r = emit_plain(c, native, p, st, io, res, options, keep, fit);
-    // Last, swaps judged by what they give back (`structure::lockstep_swaps`), only where every
-    // other way refuses, so what translated without it keeps its output (#221's review). Still
-    // refused: the earlier reason.
-    match r {
-        Err(e @ ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
-            lockstep::retry(c, native, p, io, res, options, true).map_err(|_| e)
+) -> Result<HostShader, EmitFailure> {
+    let tries = || {
+        let r = emit_plain(c, native, p, st, io, res, options, keep, fit);
+        // Last, swaps judged by what they give back (`structure::lockstep_swaps`), only where
+        // every other way refuses, so what translated without it keeps its output (#221's
+        // review). Still refused: the earlier reason.
+        match r {
+            Err(e @ ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
+                lockstep::retry(c, native, p, io, res, options, true).map_err(|_| e)
+            }
+            r => r,
         }
-        r => r,
+    };
+    retry_dead_lanes(tries)
+}
+
+fn retry_dead_lanes(emit: impl Fn() -> Result<HostShader, ShaderError>) -> Result<HostShader, EmitFailure> {
+    match emit() {
+        // Refused for a descriptor dword with no host value: everything again with the
+        // demanded-lanes proof (`lower::DEAD_LANES`), so what translated without it keeps its
+        // output. Still refused: the earlier reason.
+        Err(e @ ShaderError::Unsupported { what, .. }) if lower::no_host_value(what) && !lower::DEAD_LANES.get() => {
+            lower::DEAD_LANES.set(true);
+            let r = emit();
+            lower::DEAD_LANES.set(false);
+            r.map_err(|later| EmitFailure {
+                // Keep the first diagnostic if mesh spill proof cannot finish the translation.
+                unmade_mask_join: is_unmade_mask_join(&later),
+                error: e,
+            })
+        }
+        r => r.map_err(EmitFailure::from),
     }
 }
 
@@ -929,10 +1112,16 @@ fn emit_fast(
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
     if pixel {
-        for e in outputs.iter_mut().filter(|e| {
-            e.kind == 16 && e.comp == 9 && e.index < 8 && options.integer_targets >> e.index & 1 != 0
-        }) {
-            e.comp = 5;
+        for e in outputs.iter_mut().filter(|e| e.kind == 16) {
+            // Metal Shader Converter maps a target's output from red onward, whatever column
+            // the element starts at: start every target at red, so that an export of only blue
+            // and alpha (or alpha alone) stays in those channels. The stores' columns and the
+            // written mask follow the element.
+            e.cols += e.col;
+            e.col = 0;
+            if e.comp == 9 && e.index < 8 && options.integer_targets >> e.index & 1 != 0 {
+                e.comp = 5;
+            }
         }
     }
     if let (false, Some((texcoords, halves))) = (pixel, options.pixel_reads) {
@@ -1044,9 +1233,11 @@ fn emit_fast(
         narrow_waves: options.narrow_waves,
         wave32_host: options.wave32_host,
         zero_copy_memory: options.zero_copy_memory,
+        volume_uav_range: options.volume_uav_range,
         rect_list: options.rect_list,
         copy_params: options.copy_params,
         bvh_no_hit: options.bvh_no_hit,
+        builder_fenced: options.builder_fenced,
     };
     let guessed = graphics::is_guessed(c);
     let l = match lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options) {
@@ -1075,6 +1266,7 @@ fn emit_fast(
         }
         l => l?,
     };
+    MADE_BARRIERS.set(Some(l.barriers));
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -1221,13 +1413,13 @@ mod tests {
         assert_eq!(switches_from(|_| None), "");
         let set = |name: &str| match name {
             "BAREMETAL_DEBUG_PS_RED" => Some("1".into()),
-            "BAREMETAL_NO_LOCKSTEP" => Some("".into()),
+            "BAREMETAL_NO_ORDERED_ATOMICS" => Some("".into()),
             "BAREMETAL_DEBUG_ELSEWHERE" => Some("1".into()),
             _ => None,
         };
         assert_eq!(
             switches_from(set),
-            "BAREMETAL_DEBUG_PS_RED=1\nBAREMETAL_NO_LOCKSTEP=\n"
+            "BAREMETAL_DEBUG_PS_RED=1\nBAREMETAL_NO_ORDERED_ATOMICS=\n"
         );
     }
 
@@ -1891,6 +2083,26 @@ mod tests {
         assert_eq!(c[4..20], ours[..], "our hash differs from the validator's");
     }
 
+    #[test]
+    fn dead_lane_retry_exposes_a_later_mask_join_for_spill_proof() {
+        let first = || ShaderError::Unsupported { offset: 4, what: "a descriptor read only as data" };
+        for (what, unmade_mask_join) in [(UNMADE_MASK_JOIN, true), ("another refusal", false)] {
+            let attempts = std::cell::Cell::new(0);
+            let failure = retry_dead_lanes(|| {
+                attempts.set(attempts.get() + 1);
+                if lower::DEAD_LANES.get() {
+                    Err(ShaderError::Unsupported { offset: 16, what })
+                } else {
+                    Err(first())
+                }
+            }).unwrap_err();
+            assert_eq!(attempts.get(), 2);
+            assert!(!lower::DEAD_LANES.get());
+            assert_eq!(failure.error, first());
+            assert_eq!(failure.unmade_mask_join, unmade_mask_join);
+        }
+    }
+
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
     const TRIANGLE: u32 = 1 << 10 | 2 << 20;
     /// The edge flags of the three corners (bits 9, 19 and 29).
@@ -2154,7 +2366,7 @@ mod tests {
         isg1: &[u8],
         osg1: &[u8],
     ) -> Result<HostShader, ShaderError> {
-        emit_pixel_kept(words, inputs, input_addr, isg1, osg1, None)
+        emit_pixel_kept(words, inputs, input_addr, isg1, osg1, None, Options::default())
     }
 
     /// [`emit_pixel`] linked to a producer: only the inputs in `keep` stay in the signature.
@@ -2165,6 +2377,7 @@ mod tests {
         isg1: &[u8],
         osg1: &[u8],
         keep: Option<&lower::KeptOutputs>,
+        options: Options,
     ) -> Result<HostShader, ShaderError> {
         let native = super::NativeProgram {
             stage: super::HwStage::Ps,
@@ -2186,7 +2399,8 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native)?;
-        let out = emit_kept(&c, &native, &p, &st, &io, &res, Options::default(), keep, MeshFit::default())?;
+        let out = emit_kept(&c, &native, &p, &st, &io, &res, options, keep, MeshFit::default())
+            .map_err(|failure| failure.error)?;
         // dxil.dll, where there is one, checks the module.
         #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(
@@ -2195,6 +2409,32 @@ mod tests {
             v.validate(&mut out.dxil.clone()).unwrap();
         }
         Ok(out)
+    }
+
+    #[test]
+    fn quad_sample_mask_adds_position_and_host_data_to_the_pixel_shader() {
+        let has = |data: &[u8], name: &[u8]| data.windows(name.len()).any(|w| w == name);
+        let words = [
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0xF800_180F, 0, // exp mrt0, v0, v0, v0, v0 done vm
+            0xBF81_0000,
+        ];
+        let osg1 = rows(&[("SV_Target", 16, false)], false);
+        for has_position in [false, true] {
+            let inputs = if has_position { &[("SV_Position", 3, false)][..] } else { &[] };
+            let isg1 = rows(inputs, true);
+            let off = emit_pixel(&words, vec![], 0, &isg1, &osg1).unwrap();
+            let on = emit_pixel_kept(
+                &words, vec![], 0, &isg1, &osg1, None,
+                Options { quad_sample_mask: true, ..Options::default() },
+            ).unwrap();
+            assert!(off.user_data.is_empty());
+            assert_eq!(on.user_data, [UserData {
+                index: 0, slot: QUAD_SAMPLE_MASK, root: crate::native::RootType::Constants, dword: 0,
+            }]);
+            assert!(has(&on.dxil, b"SV_Position"));
+            assert_ne!(on.dxil, off.dxil);
+        }
     }
 
     /// A float4 element per row (16-bit ones declared so in the part).
@@ -2266,7 +2506,7 @@ mod tests {
         let full = emit_pixel(&words, inputs(), 1 << 1, &isg1, &osg1).unwrap();
         let keep = reads(&full);
         assert_eq!(keep, [(("TEXCOORD".to_string(), 1), 1)].into_iter().collect());
-        let linked = emit_pixel_kept(&words, inputs(), 1 << 1, &isg1, &osg1, Some(&keep)).unwrap();
+        let linked = emit_pixel_kept(&words, inputs(), 1 << 1, &isg1, &osg1, Some(&keep), Options::default()).unwrap();
         // The linked program reads the same element, now alone in its signature.
         assert_eq!(reads(&linked), keep);
         let c = Container::parse(&linked.dxil).unwrap();
@@ -2427,9 +2667,11 @@ mod tests {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_fenced: false,
             view_marks: false,
         })
         .expect("lower")

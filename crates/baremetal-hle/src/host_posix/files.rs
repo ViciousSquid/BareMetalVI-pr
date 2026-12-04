@@ -15,7 +15,7 @@
 //! returns, which is a legal outcome.
 //!
 //! Not done: the C runtime's file functions (`fopen`, `_wopen`, `_stat64`,
-//! ...), `MoveFileEx`, `GetDiskFreeSpace`, `CreateFile2`, file mappings,
+//! ...), `GetDiskFreeSpace`, `CreateFile2`, file mappings,
 //! share modes and locking, and `dstorage.rs` (see `docs/native-host.md`).
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use super::{HANDLES, Object, lock, new_handle, set_error};
+use super::{Object, lock, new_handle, set_error};
 
 const INVALID_HANDLE_VALUE: usize = usize::MAX;
 const INVALID_FILE_SIZE: u32 = 0xFFFF_FFFF;
@@ -199,7 +199,7 @@ pub(crate) fn metadata_of(handle: *mut c_void) -> Option<std::fs::Metadata> {
 }
 
 fn file_of(handle: *mut c_void) -> Option<Arc<FileObject>> {
-    match lock(&HANDLES).get(&(handle as usize)) {
+    match super::handles_exclusive().get(&(handle as usize)) {
         Some(Object::File(f)) => Some(f.clone()),
         _ => None,
     }
@@ -309,7 +309,7 @@ impl Overlapped {
             self.0.add(8).cast::<usize>().write(bytes);
             self.0.cast::<usize>().write(status);
             let event = self.0.add(24).cast::<usize>().read() & !1;
-            if let Some(Object::Event(e)) = lock(&HANDLES).get(&event) {
+            if let Some(Object::Event(e)) = super::handles_exclusive().get(&event) {
                 e.set();
                 super::sync::signalled();
             }
@@ -380,11 +380,15 @@ pub extern "system" fn ReadFile(
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {
+                #[cfg(target_os = "macos")]
+                baremetal_gpu::native::note_texture_write(buffer as usize, done);
                 set_error(ERROR_ACCESS_DENIED);
                 return 0;
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::native::note_texture_write(buffer as usize, done);
     if !read.is_null() {
         // SAFETY: the title's out-pointer.
         unsafe { read.write(done as u32) };
@@ -1081,7 +1085,7 @@ pub extern "system" fn FindFirstFileExW(
 }
 
 pub extern "system" fn FindNextFileW(handle: *mut c_void, data: *mut u8) -> i32 {
-    let find = match lock(&HANDLES).get(&(handle as usize)) {
+    let find = match super::handles_exclusive().get(&(handle as usize)) {
         Some(Object::Find(f)) => Some(f.clone()),
         _ => None,
     };
@@ -1100,7 +1104,7 @@ pub extern "system" fn FindNextFileW(handle: *mut c_void, data: *mut u8) -> i32 
 }
 
 pub extern "system" fn FindClose(handle: *mut c_void) -> i32 {
-    let mut handles = lock(&HANDLES);
+    let mut handles = super::handles_exclusive();
     if matches!(handles.get(&(handle as usize)), Some(Object::Find(_))) {
         handles.remove(&(handle as usize));
         1

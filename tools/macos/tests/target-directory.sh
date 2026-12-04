@@ -26,23 +26,43 @@ prepare() {
   export PATH="$root/$1/bin:$sysroot/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   export RECORD="$root/$1/invocation"
   bin_dir="$root/$1/bin"
+  cat > "$bin_dir/sysctl" <<'FIXTURE'
+#!/bin/bash
+if [[ "$*" == "-n hw.memsize" ]]; then
+  printf '%s\n' "${LAUNCH_TEST_RAM_BYTES:-34359738368}"
+else
+  exec /usr/sbin/sysctl "$@"
+fi
+FIXTURE
+  chmod +x "$bin_dir/sysctl"
   default="$repo/target"
   shared="$root/$1/shared \"quoted\" target"
   input="$root/$1/harmless input.txt"
   printf 'not a game\n' > "$input"
   printf '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n' > "$repo/Cargo.toml"
   printf 'fn main() {}\n' > "$repo/src/main.rs"
+  lift=$(finished_lift "$input")
   cd "$root"
 }
 
+# A finished lift (lift-all.sh writes .inputs last) in run-native.sh's default folder for $1.
+finished_lift() {
+  local dir
+  dir=$(source "$repo/tools/macos/native-binary.sh" && default_lift_dir "$1")
+  mkdir -p "$dir"
+  (source "$repo/tools/macos/native-binary.sh" && lift_settings) > "$dir/.settings"
+  : > "$dir/.inputs"
+  printf '%s\n' "$dir"
+}
+
 fixture() {
-  mkdir -p "$1/x86_64-apple-darwin/release"
-  cat > "$1/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+  mkdir -p "$1/release"
+  cat > "$1/release/baremetal" <<'FIXTURE'
 #!/bin/bash
 printf '%s\n' "$0" "$@" > "$RECORD"
 exit "${CHILD_STATUS:-0}"
 FIXTURE
-  chmod +x "$1/x86_64-apple-darwin/release/baremetal"
+  chmod +x "$1/release/baremetal"
 }
 
 configure() {
@@ -62,8 +82,8 @@ launch() {
   fixture "$target"
   run_script run-native.sh --console series-x "$@" "$input"
   [[ "$rc" == "${CHILD_STATUS:-0}" ]] || fail "child status: $rc"
-  /usr/bin/plutil -lint "$target/x86_64-apple-darwin/release/baremetal.app/Contents/Info.plist" >/dev/null || fail "invalid Info.plist"
-  printf '%s\n' "$target/x86_64-apple-darwin/release/baremetal.app/Contents/MacOS/baremetal" run --execute --console series-x "$@" --unimplemented zero "$input" > "$root/expected"
+  /usr/bin/plutil -lint "$target/release/baremetal.app/Contents/Info.plist" >/dev/null || fail "invalid Info.plist"
+  printf '%s\n' "$target/release/baremetal.app/Contents/MacOS/baremetal" run --execute --console series-x "$@" --unimplemented zero "$input" > "$root/expected"
   cmp "$RECORD" "$root/expected" || fail "wrong executable or arguments"
 }
 
@@ -95,7 +115,7 @@ test_invalid_run_options() {
 test_decimal_seconds() {
   fixture "$default"
   # Give the timer a bounded child to stop and record its requested duration.
-  printf '#!/bin/bash\nexec /bin/sleep 2\n' > "$default/x86_64-apple-darwin/release/baremetal"
+  printf '#!/bin/bash\nexec /bin/sleep 2\n' > "$default/release/baremetal"
   printf '#!/bin/bash\necho "$1" > "$RECORD"\n' > "$bin_dir/sleep"
   chmod +x "$bin_dir/sleep"
   run_script run-native.sh --seconds 08 "$input"
@@ -138,15 +158,15 @@ test_project() {
 test_missing() {
   configure "$CARGO_HOME" "$shared"
   reject_launch
-  contains "$shared/x86_64-apple-darwin/release/baremetal"
+  contains "$shared/release/baremetal"
   contains 'native-setup.sh'
 }
 test_not_executable() {
   configure "$CARGO_HOME" "$shared"
   fixture "$shared"
-  chmod -x "$shared/x86_64-apple-darwin/release/baremetal"
+  chmod -x "$shared/release/baremetal"
   reject_launch
-  contains "$shared/x86_64-apple-darwin/release/baremetal"
+  contains "$shared/release/baremetal"
   contains 'native-setup.sh'
 }
 test_invalid_config() {
@@ -181,8 +201,7 @@ STUB
 #!/bin/bash
 if [[ "$1" == -m ]]; then echo arm64; else echo Darwin; fi
 STUB
-  printf '#!/bin/bash\nexit 0\n' > "$bin_dir/arch"
-  cp "$bin_dir/arch" "$bin_dir/xcode-select"
+  printf '#!/bin/bash\nexit 0\n' > "$bin_dir/xcode-select"
   cat > "$TEST_SYSROOT/bin/cargo" <<'STUB'
 #!/bin/bash
 if [[ "$1" == build ]]; then
@@ -198,8 +217,8 @@ test_setup() {
   configure "$CARGO_HOME" "$shared"
   run_script native-setup.sh
   [[ "$rc" == 0 ]] || fail "setup failed"
-  contains "built $shared/x86_64-apple-darwin/release/baremetal"
-  printf '%s\n' build --release --target x86_64-apple-darwin -p baremetal > "$root/expected"
+  contains "built $shared/release/baremetal"
+  printf '%s\n' build --release -p baremetal > "$root/expected"
   cmp "$RECORD" "$root/expected" || fail "build arguments changed"
   launch "$shared"
 }
@@ -239,7 +258,7 @@ setup_with_rustup_in() {
   run_script native-setup.sh
   [[ "$rc" == 0 ]] || fail "setup failed"
   contains "rustup is in $1 but not on your PATH"
-  contains "built $shared/x86_64-apple-darwin/release/baremetal"
+  contains "built $shared/release/baremetal"
 }
 test_setup_rustup_in_cargo_home() { setup_with_rustup_in "$CARGO_HOME/bin"; }
 test_setup_rustup_in_homebrew() { setup_with_rustup_in "$HOME/homebrew/opt/rustup/bin"; }
@@ -269,21 +288,21 @@ test_launch_without_cargo() {
 }
 test_game_mode_bundle() {
   launch "$default"
-  local plist="$default/x86_64-apple-darwin/release/baremetal.app/Contents/Info.plist"
+  local plist="$default/release/baremetal.app/Contents/Info.plist"
   [[ $(/usr/bin/plutil -extract LSApplicationCategoryType raw -o - "$plist") == "public.app-category.games" ]] || fail "wrong category"
   [[ $(/usr/bin/plutil -extract LSSupportsGameMode raw -o - "$plist") == "true" ]] || fail "Game Mode not enabled"
   [[ $(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$plist") == "baremetal" ]] || fail "wrong bundle executable"
   [[ $(/usr/bin/plutil -extract CFBundleName raw -o - "$plist") == "baremetal" ]] || fail "wrong bundle name"
   # Rebuilding baremetal refreshes the staged bundle copy on the next run.
-  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'UPDATED'
+  cat > "$default/release/baremetal" <<'UPDATED'
 #!/bin/bash
 printf 'updated:%s\n' "$0" > "$RECORD"
 exit 0
 UPDATED
-  chmod +x "$default/x86_64-apple-darwin/release/baremetal"
+  chmod +x "$default/release/baremetal"
   run_script run-native.sh --console series-s "$input"
   [[ "$rc" == 0 ]] || fail "re-run failed: $rc"
-  [[ $(cat "$RECORD") == "updated:$default/x86_64-apple-darwin/release/baremetal.app/Contents/MacOS/baremetal" ]] || fail "bundle copy was not refreshed"
+  [[ $(cat "$RECORD") == "updated:$default/release/baremetal.app/Contents/MacOS/baremetal" ]] || fail "bundle copy was not refreshed"
 
   # On a real Mach-O binary, ad-hoc codesign rewrites Contents/MacOS/baremetal so `cmp -s`
   # differs; the SHA-256 stamp (kept outside Contents/ so strict bundle verification stays
@@ -391,16 +410,74 @@ test_launcher_icon_settings() {
   cmp "$work/converted.icns" "$saved"
 }
 
+test_app_name() {
+  local settings="$HOME/Library/Application Support/BareMetalVI"
+  local mach="$default/release/baremetal"
+  local name='My Game & Friends'
+  local bundle="$(dirname "$mach")/$name.app"
+  fixture "$default"
+  cp /usr/bin/true "$mach"
+
+  run_script launcher-settings.sh --apply-name "$name" "$mach"
+  [[ "$rc" == 0 && $(cat "$settings/AppName") == "$name" ]] || fail "custom name was not saved"
+  local plist="$bundle/Contents/Info.plist"
+  [[ $(/usr/bin/plutil -extract CFBundleDisplayName raw -o - "$plist") == "$name" ]] ||
+    fail "custom display name was not staged"
+  [[ $(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$plist") == dev.baremetal.native ]] ||
+    fail "custom name changed the bundle identity"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
+  local test_icon="$(dirname "$repo")/test.icns"
+  cp /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns "$test_icon"
+  /usr/bin/xattr -w org.baremetalvi.rounded-icon 1 "$test_icon"
+  run_script launcher-settings.sh --apply-icon "$test_icon" "$mach"
+  [[ "$rc" == 0 ]] && cmp -s "$test_icon" "$bundle/Contents/Resources/AppIcon.icns" ||
+    fail "the icon update did not reach the renamed bundle"
+
+  run_script launcher-settings.sh --apply-name "../escape" "$mach"
+  [[ "$rc" != 0 && $(cat "$settings/AppName") == "$name" ]] || fail "invalid name changed the preference"
+  mkdir "$(dirname "$mach")/Occupied.app"
+  run_script launcher-settings.sh --apply-name Occupied "$mach"
+  [[ "$rc" != 0 && $(cat "$settings/AppName") == "$name" &&
+     ! -e "$(dirname "$mach")/Occupied.app/Contents" ]] || fail "an unrelated app was replaced"
+  run_script launcher-settings.sh --apply-name baremetal "$mach"
+  [[ "$rc" == 0 && $(cat "$settings/AppName") == baremetal ]] || fail "default name was not restored"
+}
+
+test_restart_with_app_name() {
+  fixture "$default"
+  cat > "$default/release/baremetal" <<'FIXTURE'
+#!/bin/bash
+printf '%s\n' "$0" "$@" "$BAREMETAL_DATA_DIR" >> "$RECORD"
+if [[ "$0" == */baremetal.app/* ]]; then
+  printf '%s' 'My Game' > "$HOME/Library/Application Support/BareMetalVI/AppName"
+  touch "$BAREMETAL_SETTINGS_RESTART_PATH"
+fi
+FIXTURE
+  cd "$(dirname "$input")"
+  local profile="$(dirname "$input")/isolated profile"
+  BAREMETAL_DATA_DIR="$profile" run_script run-native.sh --console series-s "$(basename "$input")"
+  [[ "$rc" == 0 && $(grep -Fc '/baremetal.app/Contents/MacOS/baremetal' "$RECORD") == 1 &&
+     $(grep -Fc '/My Game.app/Contents/MacOS/baremetal' "$RECORD") == 1 &&
+     $(grep -Fxc -- series-s "$RECORD") == 2 &&
+     $(grep -Fxc -- "$profile" "$RECORD") == 2 &&
+     $(grep -Fxc -- "$input" "$RECORD") == 2 ]] || fail "restart did not preserve the game and arguments"
+}
+
 test_launch_preferences() {
   local settings="$HOME/Library/Application Support/BareMetalVI"
   local game="$repo/title with spaces"
   mkdir -p "$settings" "$game"
   fixture "$default"
   printf 'fixture\n' > "$game/game_TESTmaster.exe"
+  finished_lift "$game/game_TESTmaster.exe" >/dev/null
 
   run_script run-native.sh
   [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "launch without a path should stop"
   contains 'Choose a game folder with --settings'
+
+  run_script run-native.sh "$game"
+  [[ "$rc" == 0 ]] || fail "launch with the default console failed"
+  grep -Fx -- automatic "$RECORD" >/dev/null || fail "the runtime did not receive Automatic"
 
   printf '%s' series-x > "$settings/Console"
   run_script run-native.sh "$game"
@@ -414,6 +491,10 @@ test_launch_preferences() {
   grep -Fx -- series-s "$RECORD" >/dev/null || fail "CLI console did not override the preference"
   [[ $(cat "$settings/Console") == series-x ]] || fail "CLI override replaced the saved console"
 
+  run_script run-native.sh --console automatic
+  [[ "$rc" == 0 ]] || fail "launch with explicit Automatic failed"
+  grep -Fx -- automatic "$RECORD" >/dev/null || fail "explicit Automatic did not override the preference"
+
   run_script run-native.sh "$input"
   [[ "$rc" == 0 && $(cat "$settings/GamePath") == "$input" ]] || fail "explicit executable path was not remembered"
   run_script run-native.sh "$game/missing.exe"
@@ -424,7 +505,7 @@ test_window_mode_preference() {
   local settings="$HOME/Library/Application Support/BareMetalVI"
   mkdir -p "$settings"
   fixture "$default"
-  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+  cat > "$default/release/baremetal" <<'FIXTURE'
 #!/bin/bash
 printf '%s' "$BAREMETAL_SETTINGS_WINDOW_MODE" > "$RECORD"
 FIXTURE
@@ -447,11 +528,43 @@ FIXTURE
   [[ "$rc" == 0 && $(cat "$RECORD") == windowed ]] || fail "unrecognized mode did not fall back to windowed"
 }
 
+test_low_memory_console() {
+  local settings="$HOME/Library/Application Support/BareMetalVI" log
+  mkdir -p "$settings"
+  printf '%s' series-x > "$settings/Console"
+  fixture "$default"
+  export LAUNCH_TEST_RAM_BYTES=17179869184
+
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 ]] || fail "low-memory launch with a saved profile failed"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "saved Series X was used on 16 GB"
+  [[ $(cat "$settings/Console") == series-x ]] || fail "forced profile changed the preference"
+  log=$(sed -n 's/^Log: //p' "$root/output" | head -n 1)
+  grep -Fx '# console=series-s (forced: 16 GB)' "$repo/$log" >/dev/null ||
+    fail "the log did not explain the fallback"
+
+  BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=true run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "low-memory launch with explicit Series X failed"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "explicit Series X or a non-1 override bypassed the limit"
+
+  BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "developer override launch failed"
+  grep -Fx -- series-x "$RECORD" >/dev/null || fail "developer override was ignored"
+
+  LAUNCH_TEST_RAM_BYTES=25769803775 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "launch just below 24 GiB failed"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "Series X was used below 24 GiB"
+
+  LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "launch at exactly 24 GiB failed"
+  grep -Fx -- series-x "$RECORD" >/dev/null || fail "Series X was blocked at 24 GiB"
+}
+
 test_hud_preference() {
   local settings="$HOME/Library/Application Support/BareMetalVI"
   mkdir -p "$settings"
   fixture "$default"
-  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+  cat > "$default/release/baremetal" <<'FIXTURE'
 #!/bin/bash
 printf '%s\n%s' "$BAREMETAL_SETTINGS_HUD_PATH" "${BAREMETAL_STATS_HUD-unset}" > "$RECORD"
 FIXTURE
@@ -478,7 +591,7 @@ FIXTURE
 
 test_start_button_preference() {
   fixture "$default"
-  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+  cat > "$default/release/baremetal" <<'FIXTURE'
 #!/bin/bash
 printf '%s' "${BAREMETAL_KEYS-unset}" > "$RECORD"
 FIXTURE
@@ -494,13 +607,142 @@ FIXTURE
   [[ "$rc" == 0 && $(cat "$RECORD") == 2:Enter ]] || fail "explicit windowed input was ignored"
 }
 
+# run-native.sh lifts the title when the lift is missing, then runs the arm64 build on it.
+lift_stub() {
+  cat > "$repo/tools/macos/lift-all.sh" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$@" > "$RECORD.lift"
+[[ -z "${LIFT_STATUS:-}" ]] || exit "$LIFT_STATUS"
+source "$(dirname "$0")/native-binary.sh"
+mkdir -p "$2" && lift_settings > "$2/.settings" && : > "$2/.inputs"
+STUB
+}
+lift_env_fixture() {
+  fixture "$default"
+  printf '#!/bin/bash\nprintf "%%s\\n" "$BAREMETAL_LIFT_DIR" > "$RECORD"\n' > "$default/release/baremetal"
+}
+test_lift_when_missing() {
+  lift_stub
+  lift_env_fixture
+  rm "$lift/.inputs"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 ]] || fail "run failed after the lift"
+  contains 'about 40 minutes'
+  printf '%s\n' "$(dirname "$input")" "$lift" > "$root/expected"
+  cmp "$RECORD.lift" "$root/expected" || fail "wrong lift-all.sh arguments"
+  [[ $(cat "$RECORD") == "$lift" ]] || fail "BAREMETAL_LIFT_DIR does not name the lift"
+  rm "$RECORD.lift"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && ! -e "$RECORD.lift" ]] || fail "lifted again although the lift is ready"
+  run_script run-native.sh --relift "$input"
+  [[ "$rc" == 0 && -e "$RECORD.lift" ]] || fail "--relift did not run lift-all.sh"
+}
+test_lift_failure() {
+  lift_stub
+  lift_env_fixture
+  rm "$lift/.inputs"
+  LIFT_STATUS=3 run_script run-native.sh "$input"
+  [[ "$rc" == 1 && ! -e "$RECORD" ]] || fail "launched after a failed lift (status $rc)"
+  contains 'The lift failed'
+}
+test_lifted_option() {
+  lift_stub
+  lift_env_fixture
+  run_script run-native.sh --lifted "$root/own lift" "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "$root/own lift" ]] || fail "--lifted was not used"
+  printf '%s\n' "$(dirname "$input")" "$root/own lift" > "$root/expected"
+  cmp "$RECORD.lift" "$root/expected" || fail "--lifted did not lift into its folder"
+}
+
+# The lift records what it baked in (#7): a run asking for the same settings says nothing,
+# one asking for others is warned, in the terminal and in its log.
+test_lift_settings() {
+  lift_env_fixture
+  run_script run-native.sh --lifted "$lift" "$input"
+  [[ "$rc" == 0 ]] && ! grep -q 'Warning' "$root/output" || fail "warned about a matching lift"
+  BAREMETAL_OUTPUT=1920x1080 run_script run-native.sh --lifted "$lift" "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "$lift" ]] || fail "a mismatched lift did not run"
+  contains 'was made with BAREMETAL_OUTPUT=1280x720'
+  contains 'asks for BAREMETAL_OUTPUT=1920x1080'
+  grep -qF '# warning: the lift' "$repo"/runs/*/baremetal.log || fail "the run log does not carry the warning"
+  rm "$lift/.settings"
+  run_script run-native.sh --lifted "$lift" "$input"
+  contains 'does not record its baked settings'
+}
+# The default folder is keyed by game build and baked settings: another checkout reuses
+# the lift, other settings get their own folder.
+test_lift_shared_between_checkouts() {
+  lift_stub
+  lift_env_fixture
+  local other="$root/elsewhere/second checkout"
+  mkdir -p "$other"
+  cp -R "$repo/." "$other/"
+  repo="$other"
+  lift_env_fixture
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "$lift" && ! -e "$RECORD.lift" ]] || fail "the second checkout did not reuse the lift"
+  BAREMETAL_UPSCALER=7 run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") != "$lift" && -e "$RECORD.lift" ]] || fail "other settings reused the lift"
+  printf 'another build\n' >> "$input"
+  rm "$RECORD.lift"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") != "$lift" && -e "$RECORD.lift" ]] || fail "another game build reused the lift"
+}
+# A lift of the old layout (keyed by checkout path) seeds the new key as a clone, which is
+# relifted; the original stays for the launcher.
+test_lift_migration() {
+  lift_stub
+  lift_env_fixture
+  rm -r "$lift"
+  local legacy
+  legacy="$HOME/Library/Application Support/BareMetalVI Launcher/lift/${repo//\//_}"
+  mkdir -p "$legacy/sample"
+  : > "$legacy/.inputs"
+  printf 'forty minutes\n' > "$legacy/sample/libsample.dylib"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "$lift" ]] || fail "the run did not use the keyed folder"
+  contains "earlier lift in $legacy"
+  [[ -d "$lift" && ! -L "$lift" && $(cat "$lift/sample/libsample.dylib") == 'forty minutes' ]] || fail "the old lift was not cloned"
+  [[ -e "$RECORD.lift" && -f "$lift/.settings" ]] || fail "the clone was not relifted"
+  [[ -f "$legacy/.inputs" && -f "$legacy/sample/libsample.dylib" && ! -e "$legacy/.settings" ]] || fail "the old lift was changed"
+}
+# A migration stopped before lift-all.sh finishes (Ctrl-C, failed build) must not leave a folder
+# that passes for a finished lift: the clone loses the old stamp, so the next run lifts again.
+test_lift_migration_interrupted() {
+  lift_stub
+  lift_env_fixture
+  rm -r "$lift"
+  local legacy
+  legacy="$HOME/Library/Application Support/BareMetalVI Launcher/lift/${repo//\//_}"
+  mkdir -p "$legacy"
+  : > "$legacy/.inputs"
+  printf 'BAREMETAL_OUTPUT=3840x2160\n' > "$legacy/.settings"
+  LIFT_STATUS=3 run_script run-native.sh "$input"
+  [[ "$rc" == 1 && ! -e "$RECORD" ]] || fail "launched after an interrupted migration (status $rc)"
+  [[ -d "$lift" && ! -e "$lift/.inputs" && ! -e "$lift/.settings" ]] || fail "the interrupted clone kept the old stamp"
+  rm "$RECORD.lift"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && -e "$RECORD.lift" && $(cat "$RECORD") == "$lift" ]] || fail "the next run did not lift again"
+}
+# Values that patch the same bytes share a lift (resolution.rs): 1 and 1.0, upscaler 9 and 7.
+test_lift_settings_key() {
+  local a b
+  a=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_RENDER_SCALE=1 BAREMETAL_UPSCALER=9 default_lift_dir "$input")
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_RENDER_SCALE=' 1.0' BAREMETAL_UPSCALER=7 default_lift_dir "$input")
+  [[ "$a" == "$b" ]] || fail "equal patches got different lift folders"
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_RENDER_SCALE=0.75 BAREMETAL_UPSCALER=7 default_lift_dir "$input")
+  [[ "$a" != "$b" ]] || fail "another render scale reused the lift folder"
+}
+
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
   set -- default invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings launch_preferences window_mode_preference hud_preference start_button_preference
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences low_memory_console window_mode_preference hud_preference start_button_preference \
+    lift_when_missing lift_failure lifted_option lift_settings lift_shared_between_checkouts lift_migration \
+    lift_migration_interrupted lift_settings_key
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

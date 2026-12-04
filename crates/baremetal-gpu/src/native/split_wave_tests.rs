@@ -2886,7 +2886,9 @@ fn a_title_barrier_in_a_loop_the_waves_of_a_group_run_differently_is_refused() {
         .err()
         .map(|e| e.to_string())
         .expect("refused");
-    assert!(why.contains("unevenly"), "{why}");
+    // The unpaired lockstep fallback (#775) gets past the uneven barrier; the group's lane-mask
+    // join is what refuses now.
+    assert!(why.contains("lane-mask join of an untracked mask"), "{why}");
 }
 
 #[test]
@@ -2987,19 +2989,32 @@ fn stress(threads: u32, groups: u32) -> Option<(std::time::Duration, Vec<u32>)> 
 /// and in 4,096 groups of four (paired), the same threads in all. Both must be right, and the
 /// paired form no slower than four times the other (it ran 5.5 ms against 5.1 here; the spinning
 /// barrier took 518 ms and stored wrong values).
+///
+/// The times are GPU wall-clock, so other GPU work on the machine can inflate either one (#148: 93 ms
+/// against 16.7 ms in a full run). A busy GPU slows a try by a random amount, a waiting barrier slows
+/// every try by about 100 times. So the ratio is checked on up to `TRIES` tries and the test passes
+/// on the first try that holds it; the values are checked on every try.
 #[test]
 fn paired_lanes_at_the_scale_of_a_world_dispatch() {
-    let Some((one, got1)) = stress(64, 16_384) else { return };
-    let (four, got4) = stress(256, 4_096).unwrap();
-    eprintln!("one console wave a group: {one:?}; four a group (paired form): {four:?}");
+    const TRIES: usize = 5;
     // Each lane adds its wave's lane 35 (1000 + 64w + 35) once a trip: 16 trips, 17 in odd waves.
     let want = |w: u32| (1035 + 64 * w) * (16 + (w & 1));
-    assert!(got1.iter().all(|&v| v == want(0)), "one wave: {:?}", &got1[..4]);
-    for w in 0..4 {
-        let at = (w * 64) as usize;
-        assert!(got4[at..at + 64].iter().all(|&v| v == want(w)), "wave {w}: {:?}", &got4[at..at + 4]);
+    let mut times = Vec::new();
+    for _ in 0..TRIES {
+        let Some((one, got1)) = stress(64, 16_384) else { return };
+        let (four, got4) = stress(256, 4_096).unwrap();
+        eprintln!("one console wave a group: {one:?}; four a group (paired form): {four:?}");
+        assert!(got1.iter().all(|&v| v == want(0)), "one wave: {:?}", &got1[..4]);
+        for w in 0..4 {
+            let at = (w * 64) as usize;
+            assert!(got4[at..at + 64].iter().all(|&v| v == want(w)), "wave {w}: {:?}", &got4[at..at + 4]);
+        }
+        if four < one * 4 {
+            return;
+        }
+        times.push((four, one));
     }
-    assert!(four < one * 4, "the paired form waits on nothing: {four:?} against {one:?}");
+    panic!("the paired form waits on nothing: (paired, one) in {TRIES} tries: {times:?}");
 }
 
 /// Waves 2 and 3 of a group of four end before a title barrier (an early exit, as the tiled
@@ -4377,8 +4392,9 @@ fn a_loop_can_overwrite_its_shared_trip_count_after_the_first_barrier() {
     let rsrc2 = 1 << 15 | 1 << 7; // LDS and group id x in s5.
     let mut overlaps = words;
     overlaps[1] = 0xBEA2_0380; // s_mov_b32 s34, 0: the first write may race the bound read.
-    let err = try_translate_wave(&overlaps, 5, rsrc2, 128, true, options).expect_err("overlapping first trip");
-    assert!(err.to_string().contains("may reach unevenly"), "{err}");
+    // A wave64 group refused for an uneven barrier runs in lockstep unpaired (#775): each console
+    // wave reaches the barrier as on the console, so the racing first trip translates.
+    try_translate_wave(&overlaps, 5, rsrc2, 128, true, options).expect("overlapping first trip, unpaired");
     let cs = try_translate_wave(&words, 5, rsrc2, 128, true, options).expect("phase-separated writes");
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -4393,6 +4409,163 @@ fn a_loop_can_overwrite_its_shared_trip_count_after_the_first_barrier() {
     for (group, result) in f.get(DST, 4096).into_iter().enumerate() {
         assert_eq!(result, 37, "group {group}");
     }
+}
+
+#[test]
+fn a_barrier_behind_a_mask_branch_on_a_user_sgpr_runs_as_the_group_takes_it_on_the_gpu() {
+    // Two console waves (#308, from #335). The vote above runs once, then the group meets at a barrier;
+    // then a branch on user SGPR `s4` in the console compiler's mask form (`s_cselect_b64
+    // s[6:7], exec, 0`, `s_and_b64 vcc, exec, s[6:7]`, `s_cbranch_vccz`) skips a second vote and
+    // its barrier when `s4` is not 0. EXEC there is each wave's whole EXEC again, so both waves
+    // take the branch alike: 2 x 40 x 34 = 2,720 with `s4` 0, 1,360 with 1. Refused before
+    // ("unevenly"): the zero test of a mask read through EXEC counted as each wave's own.
+    let vote = [
+        0xBE9C_047E, // s_mov_b64 s[28:29], exec
+        0x7DA8_00A8, // v_cmpx_gt_u32 exec, 40, v0
+        0xBF88_0005, // s_cbranch_execz over the add
+        0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+        0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0xD800_0000,
+        0x0000_0201, // ds_add_u32 v1, v2
+        0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+    ];
+    let mut w = vec![
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD834_0000,
+        0x0000_0101, // ds_write_b32 v1, v1
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+    ];
+    w.extend(vote);
+    w.extend([
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0
+        0x8586_807E, // s_cselect_b64 s[6:7], exec, 0
+        0x87EA_067E, // s_and_b64 vcc, exec, s[6:7]
+        0xBF86_0000 | vote.len() as u32, // s_cbranch_vccz past the second vote
+    ]);
+    w.extend(vote);
+    w.extend([
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        S_WAITCNT_LGKM,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ]);
+    for (s4, want) in [(0, 2720), (1, 1360)] {
+        let got = run_io(&w, 1 << 15, 128, s4);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, [want; 128], "s4 = {s4}");
+    }
+}
+
+/// LDS word 0 set to 0 (`v1` is 0), then a barrier.
+const ZERO_WORD_0: [u32; 5] = [0x7E02_0280, 0xD834_0000, 0x0000_0101, S_WAITCNT_LGKM, 0xBF8A_0000];
+/// The vote above, once, and a barrier. In a group of two console waves, wave 0's lanes below 40
+/// enter. The 34 of them above 5 (6..=39) are the vote, and each of the 40 lanes adds 34 to LDS
+/// word 0: 40 * 34 = 1,360. Wave 1 (threads 64 to 127) has no lane below 40: it adds nothing and
+/// goes to the barrier.
+const VOTE: [u32; 11] = [
+    0xBE9C_047E, // s_mov_b64 s[28:29], exec
+    0x7DA8_00A8, // v_cmpx_gt_u32 exec, 40, v0
+    0xBF88_0005, // s_cbranch_execz over the add
+    0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+    0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+    0x7E04_0206, // v_mov_b32 v2, s6
+    0xD800_0000,
+    0x0000_0201, // ds_add_u32 v1, v2
+    0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+    S_WAITCNT_LGKM,
+    0xBF8A_0000, // s_barrier
+];
+/// Thread 64, wave 1's first, stores LDS word 0 to the group's dword: `dst[s5]`.
+const STORE_WORD_0: [u32; 9] = [
+    0x7DA4_00C0, // v_cmpx_eq_u32 exec, 64, v0
+    0xD8D8_0000,
+    0x0200_0001, // ds_read_b32 v2, v1
+    S_WAITCNT_LGKM,
+    0x7E02_0205, // v_mov_b32 v1, s5
+    0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+    GLOBAL_STORE_V2_AT_V1[0],
+    GLOBAL_STORE_V2_AT_V1[1],
+    S_ENDPGM,
+];
+
+/// One pipeline of `words` in the paired form, the only one that takes them here, in groups of two
+/// console waves (`s5` the group id): 1 group, then 4,096 (a world dispatch's scale, as #288 asks of
+/// a barrier taken for even), with each `s4` of `cases`. Every group stores that case's total.
+fn check_group_totals(words: &[u32], cases: [(u32, u32); 2]) {
+    let rsrc2 = 1 << 15 | 1 << 7; // LDS and the group id in s5.
+    let fast = try_translate_wave(words, 5, rsrc2, 128, true, without_other_forms(fast_path()));
+    assert!(fast.is_err(), "refused on the fast path");
+    let cs = translate_io(words, 5, rsrc2, 128, several_waves());
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "group totals") else { panic!("not made: {:?}", t.shaders) };
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for groups in [1, 4_096] {
+        for (s4, total) in cases {
+            f.put(DST, &[CANARY; 4_097]);
+            let mut l = NativeList::default();
+            l.set_compute_pipeline(&pso);
+            l.set_compute_root_constants(0, &[0, 0, c, d, s4]);
+            l.dispatch(groups, 1, 1).unwrap();
+            super::run(&t.host, &[&l]);
+            assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+            let mut want = vec![CANARY; 4_097];
+            want[..groups as usize].fill(total);
+            assert_eq!(f.get(DST, 4_097), want, "s4 = {s4}, {groups} groups");
+        }
+    }
+}
+
+/// #308: the vote once a trip of a loop counted to the first lane of a VGPR every lane computes
+/// from `s4`: 2 and 3 converted to float, rounded up and back are 2 and 3. Two trips add
+/// 2 * 1,360 = 2,720, three 3 * 1,360 = 4,080. One pipeline makes both counts, so the barrier is
+/// in a loop, not unrolled. Refused without `lanes_alike`: each wave's first lane read is its own.
+#[test]
+fn a_barrier_loop_counted_to_a_first_lane_every_lane_holds_sums_its_votes_at_world_scale() {
+    let mut w = vec![
+        0xBEA1_0380, // s_mov_b32 s33, 0
+        0x7E04_0C04, // v_cvt_f32_u32 v2, s4
+        0x7E04_4502, // v_ceil_f32 v2, v2
+        0x7E04_0F02, // v_cvt_u32_f32 v2, v2
+        0x7E46_0502, // v_readfirstlane_b32 s35, v2
+    ];
+    w.extend(ZERO_WORD_0);
+    w.extend(VOTE); // loop:
+    w.extend([
+        0x8121_8121, // s_add_i32 s33, s33, 1
+        0xBF06_2321, // s_cmp_eq_u32 s33, s35
+        0xBF84_FFF2, // s_cbranch_scc0 loop
+    ]);
+    w.extend(STORE_WORD_0);
+    check_group_totals(&w, [(2, 2_720), (3, 4_080)]);
+}
+
+/// #308: the mask branch of
+/// `a_barrier_behind_a_mask_branch_on_a_user_sgpr_runs_as_the_group_takes_it_on_the_gpu`. With `s4` 0
+/// the mask is each wave's EXEC, so both waves vote twice: 2 * 1,360 = 2,720. With 1 it is 0, so
+/// both skip the second vote and its barrier: 1,360.
+#[test]
+fn a_mask_branch_on_a_user_sgpr_over_a_barrier_sums_its_votes_at_world_scale() {
+    let mut w = ZERO_WORD_0.to_vec();
+    w.extend(VOTE);
+    w.extend([
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0
+        0x8586_807E, // s_cselect_b64 s[6:7], exec, 0
+        0x87EA_067E, // s_and_b64 vcc, exec, s[6:7]
+        0xBF86_0000 | VOTE.len() as u32, // s_cbranch_vccz past the second vote
+    ]);
+    w.extend(VOTE);
+    w.extend(STORE_WORD_0);
+    check_group_totals(&w, [(0, 2_720), (1, 1_360)]);
 }
 
 #[test]

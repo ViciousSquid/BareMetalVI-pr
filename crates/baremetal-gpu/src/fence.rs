@@ -68,14 +68,9 @@ pub(crate) extern "system" fn create(
 }
 
 fn set_event(event: usize) {
-    #[cfg(windows)]
-    // SAFETY: the title passed an event handle.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
-    };
     #[cfg(target_os = "macos")]
     crate::native::glue::signal_event(event);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     let _ = event;
 }
 
@@ -88,11 +83,10 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    #[cfg(target_os = "macos")]
-    if !this.is_null() && object::refs(this) == 1 {
+    object::release_boxed_with::<Fence>(this, |_| {
+        #[cfg(target_os = "macos")]
         crate::native::glue::fence_released(this);
-    }
-    object::release_boxed::<Fence>(this)
+    })
 }
 
 /// The value the fence was made with.
@@ -180,6 +174,8 @@ fn set_if(this: This, wanted: impl Fn(u64) -> bool, value: u64) -> HRESULT {
             set_event(event);
             WAITED.0.fetch_add(1, Ordering::Relaxed);
             WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::waited(baremetal_metal::frame_time::Wait::Event, since.elapsed());
         }
         !reached
     });
@@ -191,24 +187,9 @@ fn set_if(this: This, wanted: impl Fn(u64) -> bool, value: u64) -> HRESULT {
 /// title's own waits).
 static WAITED: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
 
-/// Events set since the last call and how long they waited, summed.
-pub(crate) fn take_waited() -> (u64, std::time::Duration) {
-    let n = WAITED.0.swap(0, Ordering::Relaxed);
-    (n, std::time::Duration::from_micros(WAITED.1.swap(0, Ordering::Relaxed)))
-}
-
 /// A fence's value.
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
-}
-
-/// Keeps a fence alive while a queue holds a Signal of it, until
-/// [`let_go`].
-pub(crate) fn keep(this: This) {
-    object::add_ref(this);
-}
-pub(crate) fn let_go(this: This) {
-    release(this);
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {
@@ -238,39 +219,6 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
-
-    #[cfg(windows)]
-    #[test]
-    fn signals_set_waiting_events() {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-
-        let mut f = std::ptr::null();
-        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
-        assert_eq!(slot::<extern "system" fn(This) -> u64>(f, 0x40)(f), 1);
-        // SAFETY: plain auto-reset event.
-        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
-        assert!(!event.is_null());
-        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
-        let signal = slot::<extern "system" fn(This, u64) -> HRESULT>(f, 0x50);
-        assert_eq!(wait(f, 5, event), S_OK);
-        // SAFETY: a valid event.
-        assert_ne!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(signal(f, 5), S_OK);
-        // SAFETY: as above.
-        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(wait(f, 5, event), S_OK, "already reached");
-        // SAFETY: as above.
-        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
-        // The title reads the value at the fence's address.
-        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
-        // SAFETY: the fence's value.
-        assert_eq!(unsafe { *(at as *const u64) }, 5);
-        // SAFETY: ours.
-        unsafe { CloseHandle(event) };
-        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
-    }
 
     #[test]
     fn fence1_interface_is_created_and_queried() {

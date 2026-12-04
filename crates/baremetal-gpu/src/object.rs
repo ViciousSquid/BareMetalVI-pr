@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -41,21 +41,30 @@ pub fn guid_text(g: &Iid) -> String {
 
 #[repr(C)]
 pub struct Object {
-    functions: *const *const (),
+    /// The first slot of its method table. Atomic: the bridge swaps it in place for a copy the
+    /// title can call ([`Bridge::expose`], through a cast of this word) while other threads read it.
+    functions: AtomicPtr<*const ()>,
     /// Device index (bits 0-2) and bookkeeping bits; all zero.
     bits: u32,
     refs: AtomicU32,
 }
-// SAFETY: the table is static and immutable; the count is atomic.
-unsafe impl Sync for Object {}
+
+// The title reads the table pointer as an object's first word, the bridge stores it there.
+const _: () = assert!(std::mem::offset_of!(Object, functions) == 0);
+const _: () = assert!(size_of::<Object>() == 16);
 
 impl Object {
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
-            functions: table.f.as_ptr(),
+            functions: AtomicPtr::new(table.f.as_ptr().cast_mut()),
             bits: 0,
             refs: AtomicU32::new(0),
         }
+    }
+
+    /// The first slot of its method table now: ours, or the bridged copy that replaced it.
+    pub(crate) fn functions(&self) -> *const *const () {
+        self.functions.load(Ordering::Acquire).cast_const()
     }
 }
 
@@ -65,8 +74,8 @@ pub(crate) type This = *const Object;
 /// first slot, where [`expose`] finds them from an object.
 #[repr(C)]
 pub(crate) struct Table<const N: usize> {
-    /// What the bridge calls the interface (`list`, `queue`): the
-    /// `BAREMETAL_PROFILE` and traced-call lines print `list!0x230`.
+    /// What the bridge calls the interface (`list`, `queue`): its log
+    /// lines print `list!0x230`.
     area: &'static str,
     len: usize,
     pub f: [*const (); N],
@@ -86,6 +95,7 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
 }
 
 /// An object's reference count.
+#[cfg(test)]
 pub(crate) fn refs(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.load(Ordering::Acquire)
@@ -122,38 +132,35 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     hr
 }
 
-/// How objects reach title code that is not the host's own ABI (the native macOS path: title code
-/// is Windows x64, ours System V). Set once by the app; without it objects are called as they are.
+/// How objects reach title code that is not the host's own code (the native macOS path: title code
+/// is recompiled Windows x64 code). Set once by the app; without it objects are called as they are.
 pub struct Bridge {
-    /// Whether a method table is already a bridged copy (`baremetal_loader::native::is_bridged`).
+    /// Whether a method table is already a bridged copy.
     pub is_bridged: fn(table: *const *const ()) -> bool,
-    /// The bridged copy of a method table, if it has one (`baremetal_loader::native::bridged_copy_of`).
+    /// The bridged copy of a method table, if it has one.
     pub copy_of: fn(raw: *const *const ()) -> Option<*const *const ()>,
     /// Gives the object at `this` (first word: its method table of `len` slots) a table the
-    /// title can call, in place (`baremetal_loader::native::expose_object`).
+    /// title can call, in place.
     pub expose: unsafe fn(this: *const (), len: usize, area: &'static str),
-    /// Declares that the function at the address takes floats in the Windows registers
-    /// (`baremetal_loader::native::declare_win64`).
-    pub declare_win64: fn(usize),
 }
 
 static BRIDGE: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
 
-/// Installs the bridge and declares our `extern "efiapi"` methods to it. Before the title runs.
+/// Installs the bridge. Before the title runs; the first call wins.
 pub fn set_bridge(bridge: Bridge) {
-    let declare = bridge.declare_win64;
-    if BRIDGE.set(bridge).is_ok() {
-        for f in crate::list::win64_methods() {
-            declare(f);
-        }
-    }
+    let _ = BRIDGE.set(bridge);
 }
 
 /// Signatures (in `baremetal-rt`'s notation: `i` integer, `d` double, `f` float, `>`, result) of the methods
 /// that take a float by value, for hosts that cannot read them from where the Windows ABI puts them
 /// (the arm64 host); every other method is called with its integer arguments.
 pub fn method_sigs() -> Vec<(usize, &'static str)> {
-    crate::list::method_sigs()
+    let mut sigs = crate::list::method_sigs();
+    // `ignore() -> HRESULT`, a slot of the device and list tables. Its body (`mov w0, #0; ret`) is
+    // identical to other functions', so the linker can fold it into one of them and the symbol at its
+    // address is then another function's: record it by address, not by name.
+    sigs.push((ignore as *const () as usize, ">w"));
+    sigs
 }
 
 /// The command list's methods as `(slot, address)`, in the older titles' layout: for a host that checks
@@ -178,7 +185,7 @@ fn expose(object: This) {
     // SAFETY: `object` is one of ours; its first word points at the slots of a `Table` unless it
     // was bridged already.
     unsafe {
-        let functions = (*object).functions;
+        let functions = (*object).functions();
         if (bridge.is_bridged)(functions) {
             return;
         }
@@ -228,10 +235,21 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_with::<T>(this, |_| {})
+}
+
+/// Release for objects made by [`hand_out`]: runs `on_last` on the `1 -> 0`
+/// transition before clearing private data and freeing the box.
+pub(crate) fn release_boxed_with<T>(this: This, on_last: impl FnOnce(&T)) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            // SAFETY: that was the last reference to a `Box<T>`.
+            on_last(unsafe { &*this.cast::<T>() });
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
@@ -242,7 +260,7 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
                     data.remove(&key);
                 }
             }
-            // SAFETY: that was the last reference to a `Box<T>`.
+            // SAFETY: that was the last reference to a `Box<T>`, and `on_last` has returned.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             0
         }
@@ -437,32 +455,6 @@ fn trace_missing(kind: usize, slot: usize, args: [usize; 6]) {
 /// module.
 #[inline(never)]
 fn caller() -> String {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-        use windows_sys::Win32::System::LibraryLoader::{
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            GetModuleHandleExW,
-        };
-        let mut frame = std::ptr::null_mut();
-        // SAFETY: room for one frame; skips this function and its caller.
-        if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1 {
-            let mut module = std::ptr::null_mut();
-            // SAFETY: looks up the module holding the address, no reference.
-            let found = unsafe {
-                GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    frame as *const u16,
-                    &mut module,
-                )
-            };
-            if found != 0 {
-                return format!("+{:#x}", frame as usize - module as usize);
-            }
-            return format!("{frame:?}");
-        }
-    }
     String::new()
 }
 
@@ -503,7 +495,7 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
 #[cfg(test)]
 pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     // SAFETY: `object` is ours and its table has the slot.
-    let f = unsafe { *(*object).functions.add(offset / 8) };
+    let f = unsafe { *(*object).functions().add(offset / 8) };
     // SAFETY: the caller names the slot's signature.
     unsafe { std::mem::transmute_copy(&f) }
 }
@@ -513,7 +505,7 @@ mod tests {
     use super::*;
 
     /// The bridge reads each table's length and interface name from its header, whatever its
-    /// size, so traced calls and `BAREMETAL_PROFILE` keys say `device!0x230`, not `d3d12!0x230`.
+    /// size, so its log lines say `device!0x230`, not `d3d12!0x230`.
     #[test]
     fn tables_name_their_interface() {
         static SMALL: Table<7> = Table::new("small", [std::ptr::null(); 7]);
@@ -522,8 +514,30 @@ mod tests {
         unsafe {
             assert_eq!(table_header(SMALL.f.as_ptr()), (7, "small"));
             assert_eq!(table_header(LARGE.f.as_ptr()), (160, "large"));
-            assert_eq!(table_header((*crate::device::device()).functions), (160, "device"));
+            assert_eq!(
+                table_header((*crate::device::device()).functions()),
+                (160, "device")
+            );
         }
+    }
+
+    /// `expose_object` swaps an object's table in place, on another thread, by storing through
+    /// its first word cast to an `AtomicPtr`: the object reads the new table from its field.
+    #[test]
+    fn a_table_the_bridge_stores_in_the_first_word_is_the_objects() {
+        static OURS: Table<7> = Table::new("ours", [std::ptr::null(); 7]);
+        static BRIDGED: Table<9> = Table::new("bridged", [std::ptr::null(); 9]);
+        static OBJECT: Object = Object::new(&OURS);
+        std::thread::spawn(|| {
+            let this: This = &OBJECT;
+            // SAFETY: as `expose_object` does: the first word is the table pointer.
+            let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
+            word.store(BRIDGED.f.as_ptr().cast_mut(), Ordering::Release);
+        })
+        .join()
+        .unwrap();
+        // SAFETY: the slots of a `Table`.
+        assert_eq!(unsafe { table_header(OBJECT.functions()) }, (9, "bridged"));
     }
 
     const TAG: Iid = [1; 16];
@@ -660,6 +674,135 @@ mod tests {
             assert_eq!(set_private_data(this, &id, 1, b"a".as_ptr()), S_OK);
         }
         assert_eq!(release_boxed::<OwnedObject>(this), 0);
+    }
+
+    #[test]
+    fn release_boxed_with_runs_teardown_once_after_decrement_and_before_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        #[repr(C)]
+        struct Tracked {
+            object: Object,
+            stage: Arc<AtomicUsize>,
+        }
+
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                assert_eq!(
+                    self.stage.fetch_add(1, Ordering::SeqCst),
+                    1,
+                    "on_last must run before Drop"
+                );
+            }
+        }
+
+        // Null pointer is a no-op and never invokes `on_last`.
+        let mut called = false;
+        assert_eq!(
+            release_boxed_with::<Tracked>(std::ptr::null(), |_| called = true),
+            0
+        );
+        assert!(!called);
+
+        static TABLE: Table<0> = Table::new("test", []);
+        let stage = Arc::new(AtomicUsize::new(0));
+        let this: This = Box::into_raw(Box::new(Tracked {
+            object: Object::new(&TABLE),
+            stage: stage.clone(),
+        }))
+        .cast();
+        assert_eq!(add_ref(this), 1);
+        assert_eq!(add_ref(this), 2);
+
+        // Non-final release decrements without running `on_last` or dropping.
+        let mut on_last_calls = 0usize;
+        assert_eq!(
+            release_boxed_with::<Tracked>(this, |_| on_last_calls += 1),
+            1
+        );
+        assert_eq!(on_last_calls, 0);
+        assert_eq!(stage.load(Ordering::SeqCst), 0);
+
+        // Final release transitions 1 -> 0 first, runs `on_last`, then drops.
+        assert_eq!(
+            release_boxed_with::<Tracked>(this, |tracked| {
+                assert_eq!(refs(this), 0);
+                assert_eq!(tracked.stage.fetch_add(1, Ordering::SeqCst), 0);
+                on_last_calls += 1;
+            }),
+            0
+        );
+        assert_eq!(on_last_calls, 1);
+        assert_eq!(stage.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn release_boxed_with_concurrent_releases_run_teardown_exactly_once() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+
+        #[repr(C)]
+        struct Shared {
+            object: Object,
+            teardowns: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for Shared {
+            fn drop(&mut self) {
+                assert_eq!(self.teardowns.load(Ordering::SeqCst), 1);
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        static TABLE: Table<0> = Table::new("test", []);
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 500;
+        let start = Barrier::new(THREADS);
+        let done = Barrier::new(THREADS);
+        let target = AtomicUsize::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..THREADS - 1 {
+                s.spawn(|| loop {
+                    start.wait();
+                    let ptr = target.load(Ordering::Acquire);
+                    if ptr == 0 {
+                        break;
+                    }
+                    release_boxed_with::<Shared>(ptr as This, |shared| {
+                        shared.teardowns.fetch_add(1, Ordering::SeqCst);
+                    });
+                    done.wait();
+                });
+            }
+
+            for _ in 0..ROUNDS {
+                let teardowns = Arc::new(AtomicUsize::new(0));
+                let drops = Arc::new(AtomicUsize::new(0));
+                let this: This = Box::into_raw(Box::new(Shared {
+                    object: Object::new(&TABLE),
+                    teardowns: teardowns.clone(),
+                    drops: drops.clone(),
+                }))
+                .cast();
+                for _ in 0..THREADS {
+                    add_ref(this);
+                }
+                target.store(this as usize, Ordering::Release);
+                start.wait();
+                release_boxed_with::<Shared>(this, |shared| {
+                    shared.teardowns.fetch_add(1, Ordering::SeqCst);
+                });
+                done.wait();
+                assert_eq!(teardowns.load(Ordering::SeqCst), 1);
+                assert_eq!(drops.load(Ordering::SeqCst), 1);
+            }
+
+            target.store(0, Ordering::Release);
+            start.wait();
+        });
     }
 
     #[test]

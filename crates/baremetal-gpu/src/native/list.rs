@@ -5,9 +5,9 @@
 //! Title addresses are kept as addresses: they resolve to GPU buffers when the list is submitted, by
 //! which time the pool observer has told us about every mapping the title made.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use baremetal_backend::backend::{RootLayout, RootParam};
+use baremetal_backend::backend::{RootArgs, RootLayout, RootParam};
 use baremetal_backend::resources::{
     ClearRect, DrawCall, DrawState, GraphicsBackend, HeapKind, Topology, Viewport,
 };
@@ -26,10 +26,27 @@ pub struct PendingTyped {
     typed: Vec<u64>,
     explicit: Vec<u64>,
     explicit_count: usize,
+    /// The batch leaves typed candidates ordered even after their pending bits are drained.
+    batch_ordered: Option<BTreeSet<usize>>,
 }
 
 impl PendingTyped {
+    pub(super) fn new(track_batch: bool) -> Self {
+        Self { batch_ordered: track_batch.then(BTreeSet::new), ..Self::default() }
+    }
+
+    pub(super) fn batch_ordered(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        self.batch_ordered.iter().flat_map(move |slots| slots.range(range.clone()).copied())
+    }
+
     pub fn set(&mut self, index: usize, is_typed: bool, is_explicit: bool) {
+        if let Some(slots) = &mut self.batch_ordered {
+            if is_typed {
+                slots.insert(index);
+            } else {
+                slots.remove(&index);
+            }
+        }
         let word = index >> 6;
         if !is_typed && word >= self.typed.len() {
             return;
@@ -71,6 +88,12 @@ impl PendingTyped {
 
     pub fn has_explicit(&self) -> bool {
         self.explicit_count > 0
+    }
+
+    pub(super) fn has_slot_metadata(&self, index: usize) -> bool {
+        self.contains(index)
+            || self.is_explicit(index)
+            || self.batch_ordered.as_ref().is_some_and(|slots| slots.contains(&index))
     }
 
     pub fn drain_range(&mut self, start: usize, end: usize, out: &mut Vec<usize>) {
@@ -131,6 +154,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// View pairs of the pool-offset contract ([`super::addr`]) written into the heap's reserved
     /// entries so far, and the pairs' epoch they were written in.
     pub pairs: std::cell::Cell<(u64, usize)>,
+    pub(super) guest: std::cell::RefCell<super::host::GuestHeap>,
     /// The page table built for this heap (its view indices are the heap's own) and the pool-table
     /// generation it is current for.
     pub table: std::cell::RefCell<Option<(u64, Rc<super::addr::Pages<B>>)>>,
@@ -330,10 +354,10 @@ impl std::ops::Deref for TitleViews {
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
-    of: Entries<usize>,
-    entries: std::collections::HashMap<usize, Vec<usize>>,
+    pub(super) of: Entries<usize>,
+    entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
-    gone: std::collections::HashMap<usize, Vec<usize>>,
+    gone: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
 }
 
 impl Shown {
@@ -345,8 +369,8 @@ impl Shown {
 /// The host-memory buffer (`NativeHost::own_buffer`) each heap entry shows (`of`), and each
 /// buffer's entries (`entries`; may be stale until [`NativeHeap::take_own_entries`] checks `of`).
 pub struct OwnShown {
-    of: Entries<usize>,
-    entries: std::collections::HashMap<usize, Vec<usize>>,
+    pub(super) of: Entries<usize>,
+    entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
 }
 
 impl OwnShown {
@@ -451,6 +475,12 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn shows_own_at(&self, index: usize) -> bool {
+        self.own_buffers.borrow().of.contains_key(&index)
+    }
+
     /// The entries that show host-memory buffer `resource`, which they stop showing.
     pub fn take_own_entries(&self, resource: usize) -> Vec<usize> {
         let OwnShown { of, entries } = &mut *self.own_buffers.borrow_mut();
@@ -507,6 +537,8 @@ pub struct Binding {
     pub heap: bool,
     /// Resource-heap entries this stage may dereference when residency sets are off.
     pub heap_access: StageHeapAccess,
+    /// This compute stage uses only raw/structured buffers, CBVs and samplers.
+    pub buffer_only: bool,
     /// Texture indices loaded from a table SRV at a draw-constant byte offset.
     pub texture_indices: Vec<StageTextureIndex>,
     /// Pixel stage's resource-heap access when the render pipeline has a pixel shader (kept even
@@ -521,7 +553,76 @@ pub struct Binding {
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
     pub rect_strip: bool,
+    #[doc(hidden)]
+    pub bake_meta_cache: BakeMetaCell,
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BakeMeta {
+    pub is_heap_draw: bool,
+    pub has_tex_idx: bool,
+    pub root_cbv_mask: u64,
+    pub table_max_entries: [u16; 16],
+    pub ps_sbuf_masks: [u64; 16],
+}
+
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct BakeMetaCell(std::cell::OnceCell<BakeMeta>);
+
+impl Clone for BakeMetaCell {
+    fn clone(&self) -> Self {
+        Self(std::cell::OnceCell::new())
+    }
+}
+
+impl Binding {
+    pub(crate) fn bake_meta(&self) -> &BakeMeta {
+        self.bake_meta_cache.0.get_or_init(|| {
+            let is_heap_draw = self.heap
+                || self.ps.as_ref().is_some_and(|p| p.heap)
+                || self.ps_heap_access.as_ref().is_some_and(|a| a.unbounded);
+            let has_tex_idx = !self.texture_indices.is_empty()
+                || self.ps.as_ref().is_some_and(|p| !p.texture_indices.is_empty());
+            let mut root_cbv_mask = 0u64;
+            for &(vs, vk) in self.views.iter().chain(self.ps.iter().flat_map(|p| p.views.iter())) {
+                if vk == View::Cbv && vs < 64 {
+                    root_cbv_mask |= 1u64 << vs;
+                }
+            }
+            let mut table_max_entries = [16u16; 16];
+            for &(slot, n) in self.table_entries.iter().chain(self.ps.iter().flat_map(|p| p.table_entries.iter())) {
+                if let Some(cur) = table_max_entries.get_mut(usize::from(slot)) {
+                    let clamped = n.min(u16::MAX as usize) as u16;
+                    if clamped > *cur {
+                        *cur = clamped;
+                    }
+                }
+            }
+            let mut ps_sbuf_masks = [0u64; 16];
+            if let Some(a) = &self.ps_heap_access {
+                for el in &a.bounded {
+                    if let StageHeapElem::Table { slot, offset, writes: false } = el
+                        && *offset < 64
+                        && let Some(m) = ps_sbuf_masks.get_mut(usize::from(*slot))
+                    {
+                        *m |= 1u64 << *offset;
+                    }
+                }
+            }
+            BakeMeta {
+                is_heap_draw,
+                has_tex_idx,
+                root_cbv_mask,
+                table_max_entries,
+                ps_sbuf_masks,
+            }
+        })
+    }
+}
+
+/// The most words a sampled heap index's per-lane selects and phis are followed through.
+const TEXTURE_INDEX_WORDS: usize = 64;
 
 /// One raw buffer dword that a translated stage uses as a sampled texture index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -532,7 +633,19 @@ pub struct StageTextureIndex {
     pub dword: u32,
     pub mask: u32,
     pub byte_offset: u32,
+    /// `(table, entry)`: the offset's base is dword `dword` of this raw table view rather than
+    /// of root constants `constants` (a character's per-figure block offset, #230).
+    pub base_view: Option<(u8, u32)>,
+    /// Nonzero: the offset also adds a lane's material slot times this many bytes, so the
+    /// index may be at any of [`TEXTURE_INDEX_SLOTS`] such offsets (#230).
+    pub stride: u32,
+    /// Found only by #230's wider analysis (a word a lane picks among several, a view base or a
+    /// slot stride): followed only with `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS`.
+    pub wide: bool,
 }
+
+/// The material slots a [`StageTextureIndex`] with a stride is followed over.
+pub const TEXTURE_INDEX_SLOTS: u32 = 16;
 
 /// One statically bounded resource-heap access of a translated shader stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -541,6 +654,8 @@ pub enum StageHeapElem {
     Table { slot: u8, offset: u32, writes: bool },
     /// Pool-offset contract view pairs `[heap.count .. heap.count + 2 * pairs)`.
     Pairs { writes: bool },
+    /// A root SRV/UAV heap index filled into this user-data dword at submit.
+    RootPair { dword: u32, writes: bool },
     /// Fixed constant heap index `index`.
     Fixed { index: u32, writes: bool },
 }
@@ -566,6 +681,24 @@ impl Default for StageHeapAccess {
     }
 }
 
+impl StageHeapAccess {
+    pub(super) fn bound_root_pairs(&self, root: &RootArgs) -> Option<Vec<(usize, bool)>> {
+        let mut views = Vec::new();
+        for &elem in &self.bounded {
+            match elem {
+                StageHeapElem::RootPair { dword, writes } => {
+                    let at = dword as usize * 4;
+                    let index = u32::from_le_bytes(root.0.get(at..at + 4)?.try_into().ok()?);
+                    views.push((index as usize, writes));
+                }
+                StageHeapElem::Pairs { .. } => return None,
+                _ => {}
+            }
+        }
+        Some(views)
+    }
+}
+
 /// A root view's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -576,7 +709,7 @@ pub enum View {
 
 impl Binding {
     pub fn of(shader: &baremetal_shader::emit::HostShader) -> Binding {
-        let info = analyze_dxil(&shader.dxil, &shader.user_data);
+        let info = analyze_dxil(&shader.dxil, &shader.user_data, shader.stage == baremetal_shader::HwStage::Cs);
         let typed_buffers = info.typed_buffers;
         Binding {
             dwords: shader.user_data_dwords() as usize,
@@ -616,11 +749,13 @@ impl Binding {
             heap_typed_buffers: typed_buffers && shader.heap,
             heap: shader.heap,
             heap_access: info.heap_access,
+            buffer_only: info.buffer_only,
             texture_indices: info.texture_indices,
             ps_heap_access: None,
             split_mesh: false,
             name: "".into(),
             rect_strip: false,
+            bake_meta_cache: BakeMetaCell::default(),
         }
     }
 
@@ -675,6 +810,7 @@ impl Binding {
 
 struct DxilInfo {
     typed_buffers: bool,
+    buffer_only: bool,
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
 }
@@ -686,11 +822,20 @@ struct DxilInfo {
 ///    entries are statically bounded (`Table`, `Pairs`, `Fixed`) vs unbounded (`unbounded`).
 ///
 /// Defaults conservatively on unrecognized or abbreviated bitcode.
-fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData]) -> DxilInfo {
+fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], prove_buffer_only: bool) -> DxilInfo {
     baremetal_backend::dxil::dxil_bitcode(dxil)
-        .and_then(|bc| scan_dxil_info(bc, user_data))
+        .and_then(|bc| {
+            let info = scan_dxil_info(bc, user_data, prove_buffer_only);
+            if info.is_none() && prove_buffer_only {
+                // A program the scope check cannot decode can still use legacy binding analysis.
+                scan_dxil_info(bc, user_data, false)
+            } else {
+                info
+            }
+        })
         .unwrap_or(DxilInfo {
             typed_buffers: true,
+            buffer_only: false,
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
         })
@@ -708,6 +853,7 @@ fn dedup_stage_elems(elems: &mut Vec<StageHeapElem>) {
     let key = |e: &StageHeapElem| match *e {
         StageHeapElem::Table { slot, offset, writes } => (0u8, slot, offset, !writes),
         StageHeapElem::Pairs { writes } => (1, 0, 0, !writes),
+        StageHeapElem::RootPair { dword, writes } => (1, 1, dword, !writes),
         StageHeapElem::Fixed { index, writes } => (2, 0, index, !writes),
     };
     elems.sort_unstable_by_key(key);
@@ -721,6 +867,7 @@ fn dedup_stage_elems(elems: &mut Vec<StageHeapElem>) {
 fn scan_dxil_info(
     bc: &[u8],
     user_data: &[baremetal_shader::emit::UserData],
+    prove_buffer_only: bool,
 ) -> Option<DxilInfo> {
     use baremetal_shader::RootType;
     use baremetal_shader::emit::{
@@ -738,6 +885,7 @@ fn scan_dxil_info(
     enum Node {
         Other,
         UserCbv,
+        Or(u32, u32),
         MemoryTable,
         UserRow(u32),
         UserDword(u32),
@@ -794,6 +942,7 @@ fn scan_dxil_info(
     let mut has_typed_props = false;
     let mut has_buf_load_store = false;
     let mut has_get_dims = false;
+    let mut buffer_only = prove_buffer_only;
     let mut seen_symtab = false;
     let mut fn_create_from_binding: Option<u64> = None;
     let mut fn_create_from_heap: Option<u64> = None;
@@ -974,6 +1123,8 @@ fn scan_dxil_info(
                                             fn_create_from_binding = Some(val_id);
                                         } else if scratch == b"dx.op.createHandleFromHeap" {
                                             fn_create_from_heap = Some(val_id);
+                                        } else if scratch.starts_with(b"dx.op.createHandle") {
+                                            buffer_only = false;
                                         } else if scratch == b"dx.op.annotateHandle" {
                                             fn_annotate = Some(val_id);
                                         } else if scratch == b"dx.op.cbufferLoadLegacy.i32" {
@@ -1004,7 +1155,7 @@ fn scan_dxil_info(
                         }
                         let fty = *defined_func_tys.get(func_idx)?;
                         func_idx += 1;
-                        if fn_create_from_heap.is_none() {
+                        if fn_create_from_heap.is_none() && !buffer_only {
                             r.bit = sub_end;
                             continue;
                         }
@@ -1016,6 +1167,7 @@ fn scan_dxil_info(
                         let mut nodes: Vec<Node> = Vec::new();
                         let mut phi_args: Vec<u32> = Vec::new();
                         let mut heap_handles: Vec<HeapHandle> = Vec::new();
+                        let mut unannotated = Vec::new();
 
                         let const_raw = |id: u64| -> Option<u32> {
                             id.checked_sub(value_base)
@@ -1059,6 +1211,7 @@ fn scan_dxil_info(
                                                 7 => Node::Shl(a, b),
                                                 8 => Node::LShr(a, b),
                                                 10 => Node::And(a, b),
+                                                11 => Node::Or(a, b),
                                                 _ => Node::Other,
                                             };
                                             nodes.push(node);
@@ -1138,6 +1291,23 @@ fn scan_dxil_info(
                                             let arg = |k: usize| -> Option<u64> {
                                                 inst_id.checked_sub(*ops.get(4 + k)?)
                                             };
+                                            // The emitter creates every resource handle through
+                                            // these two ops and annotates it in the same function.
+                                            // Kind 10 (typed buffers) can use a Metal texture view.
+                                            if buffer_only {
+                                                if Some(callee) == fn_create_from_binding || Some(callee) == fn_create_from_heap {
+                                                    unannotated.push(inst_id);
+                                                } else if Some(callee) == fn_annotate {
+                                                    let props = arg(2).and_then(props_raw);
+                                                    buffer_only = ops.len() == 7 && matches!(props.map(|p| p & 0xff), Some(11..=14));
+                                                    let handle = arg(1)?;
+                                                    if let Some(i) = unannotated.iter().position(|&id| id == handle) {
+                                                        unannotated.swap_remove(i);
+                                                    } else {
+                                                        buffer_only = false;
+                                                    }
+                                                }
+                                            }
                                             let node = if Some(callee) == fn_create_from_binding && ops.len() == 8 {
                                                 match bind_raw(arg(1)?) {
                                                     Some((0, USER_DATA_SPACE, 2)) => Node::UserCbv,
@@ -1219,6 +1389,7 @@ fn scan_dxil_info(
                             }
                         }
                         r.bit = sub_end;
+                        buffer_only &= unannotated.is_empty();
 
                         let node_of = |id: u32| -> Option<Node> {
                             u64::from(id)
@@ -1368,7 +1539,7 @@ fn scan_dxil_info(
                                             && matches!(u.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW)
                                     });
                                     if is_root_pair {
-                                        out.push(StageHeapElem::Pairs { writes });
+                                        out.push(StageHeapElem::RootPair { dword: ud_idx, writes });
                                     }
                                     is_root_pair
                                 }
@@ -1436,16 +1607,8 @@ fn scan_dxil_info(
                             }
                             None
                         }
-                        // Recognize the translated raw dword load and 32-byte resource-heap
-                        // index. Reject offsets that depend on lane values or additional data.
-                        let loaded_texture = |index| -> Option<StageTextureIndex> {
-                            let Node::LShr(address, shift) = node_of(index)? else { return None };
-                            let (shifted, add) = strip_adds(address, node_of, constant)?;
-                            let Node::Shl(word, up) = node_of(shifted)? else { return None };
-                            if add != 0 || constant(shift) != Some(5) || constant(up) != Some(5) {
-                                return None;
-                            }
-                            let Node::RawBits { index, offset } = node_of(word)? else { return None };
+                        // The raw table view a heap index names: (table slot, entry).
+                        let raw_view = |index: u32| -> Option<(u8, u32)> {
                             let Node::LShr(table_byte, table_shift) = node_of(skip_null_guard(index))? else {
                                 return None;
                             };
@@ -1458,23 +1621,92 @@ fn scan_dxil_info(
                             if !table_offset.is_multiple_of(32) || (table_offset as i32) < 0 {
                                 return None;
                             }
-                            let (base, byte_offset) = strip_adds(offset, node_of, constant)?;
+                            Some((table, table_offset >> 5))
+                        };
+                        // One raw dword load: its offset is a constant past a root constant or
+                        // past a dword at a fixed offset of another raw table view (#230).
+                        // Reject offsets that depend on lane values or additional data.
+                        let loaded_word = |word: u32, picked: bool| -> Option<StageTextureIndex> {
+                            let Node::RawBits { index, offset } = node_of(word)? else { return None };
+                            let (table, entry) = raw_view(index)?;
+                            // Constants, one base and at most one lane term `slot << k`, possibly
+                            // or-ed with a constant below `1 << k` (#230).
+                            let mut terms = vec![offset];
+                            let (mut base, mut byte_offset, mut stride) = (None, 0u32, 0u32);
+                            let lane = |v: u32| -> Option<u32> {
+                                let Node::Shl(x, k) = node_of(v)? else { return None };
+                                let k = constant(k)?;
+                                (constant(x).is_none() && (2..=8).contains(&k)).then_some(1 << k)
+                            };
+                            for _ in 0..32 {
+                                let Some(t) = terms.pop() else { break };
+                                if let Some(k) = constant(t) {
+                                    byte_offset = byte_offset.wrapping_add(k);
+                                    continue;
+                                }
+                                match node_of(t)? {
+                                    Node::Add(a, b) => terms.extend([a, b]),
+                                    _ if stride == 0 && lane(t).is_some() => stride = lane(t)?,
+                                    Node::Or(a, b) if stride == 0 => {
+                                        let (l, c) = if constant(a).is_some() { (b, a) } else { (a, b) };
+                                        let (l, c) = (lane(l)?, constant(c)?);
+                                        if c >= l {
+                                            return None;
+                                        }
+                                        stride = l;
+                                        byte_offset = byte_offset.wrapping_add(c);
+                                    }
+                                    _ if base.is_none() => base = Some(t),
+                                    _ => return None,
+                                }
+                            }
+                            if !terms.is_empty() {
+                                return None;
+                            }
+                            let base = base?;
                             let (base, mask) = match node_of(base)? {
                                 Node::And(a, b) if constant(b) == Some(!3) => (a, !3),
                                 Node::And(a, b) if constant(a) == Some(!3) => (b, !3),
-                                Node::UserDword(_) => (base, u32::MAX),
+                                _ => (base, u32::MAX),
+                            };
+                            let (constants, dword, base_view) = match node_of(base)? {
+                                Node::UserDword(ud_idx) => {
+                                    let data =
+                                        user_data.iter().find(|u| u.index == ud_idx && u.root == RootType::Constants)?;
+                                    (data.slot, data.dword, None)
+                                }
+                                Node::RawBits { index, offset } => {
+                                    let at = constant(offset)?;
+                                    if !at.is_multiple_of(4) {
+                                        return None;
+                                    }
+                                    (0, at / 4, Some(raw_view(index)?))
+                                }
                                 _ => return None,
                             };
-                            let Node::UserDword(ud_idx) = node_of(base)? else { return None };
-                            let data = user_data.iter().find(|u| u.index == ud_idx && u.root == RootType::Constants)?;
-                            Some(StageTextureIndex {
-                                table,
-                                entry: table_offset >> 5,
-                                constants: data.slot,
-                                dword: data.dword,
-                                mask,
-                                byte_offset,
-                            })
+                            let wide = picked || base_view.is_some() || stride != 0;
+                            Some(StageTextureIndex { table, entry, constants, dword, mask, byte_offset, base_view, stride, wide })
+                        };
+                        // Recognize the translated 32-byte resource-heap index of a loaded word,
+                        // or of each of the words a lane picks from (a material slot's, #230).
+                        let loaded_textures = |index, out: &mut Vec<StageTextureIndex>| {
+                            let Some(Node::LShr(address, shift)) = node_of(index) else { return };
+                            let Some((shifted, add)) = strip_adds(address, node_of, constant) else { return };
+                            let Some(Node::Shl(word, up)) = node_of(shifted) else { return };
+                            if add != 0 || constant(shift) != Some(5) || constant(up) != Some(5) {
+                                return;
+                            }
+                            let mut words = vec![(word, false)];
+                            for _ in 0..TEXTURE_INDEX_WORDS {
+                                let Some((w, picked)) = words.pop() else { return };
+                                match node_of(w) {
+                                    Some(Node::Select(t, f)) => words.extend([(t, true), (f, true)]),
+                                    Some(Node::Phi(start, len)) => words.extend(
+                                        phi_args.iter().skip(start as usize).take(usize::from(len)).map(|&a| (a, true)),
+                                    ),
+                                    _ => out.extend(loaded_word(w, picked)),
+                                }
+                            }
                         };
                         let mut visiting = Vec::new();
                         let mut seen = Vec::new();
@@ -1482,8 +1714,8 @@ fn scan_dxil_info(
                         for handle in heap_handles {
                             let writes = !handle.annotated || handle.writes;
                             let idx_id = skip_null_guard(handle.index);
-                            if handle.sampled && !writes && let Some(source) = loaded_texture(idx_id) {
-                                texture_indices.push(source);
+                            if handle.sampled && !writes {
+                                loaded_textures(idx_id, &mut texture_indices);
                             }
                             visiting.clear();
                             seen.clear();
@@ -1519,6 +1751,7 @@ fn scan_dxil_info(
     texture_indices.dedup();
     Some(DxilInfo {
         typed_buffers: has_buf_load_store || (has_get_dims && has_typed_props),
+        buffer_only: buffer_only && seen_symtab && func_idx != 0 && func_idx == defined_func_tys.len(),
         heap_access: StageHeapAccess {
             unbounded: stage_unbounded,
             unbounded_writes: stage_unbounded_writes,
@@ -1586,14 +1819,6 @@ impl<B: GraphicsBackend> Targets<B> {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(super) type DrawStateSnap<B> = (
-    Vec<Option<Root<B>>>,
-    Vec<(usize, u64, u32)>,
-    Option<(u64, u32, bool)>,
-    DrawState,
-);
-
 /// Target and independent depth/stencil clear values (`None` preserves a plane).
 type DepthClear<T> = (Rc<T>, Option<f32>, Option<u8>);
 
@@ -1658,7 +1883,7 @@ pub enum Cmd<B: GraphicsBackend> {
         slice_pitch: usize,
     },
     Clear {
-        color: Option<(Rc<B::Texture>, [f32; 4])>,
+        color: Option<(Rc<B::Texture>, [f64; 4])>,
         depth: Option<DepthClear<B::Texture>>,
         rects: Option<Rc<[ClearRect]>>,
     },
@@ -1689,6 +1914,26 @@ pub enum Cmd<B: GraphicsBackend> {
         root: Vec<Option<Root<B>>>,
         sky: Option<Rc<B::Texture>>,
     },
+    /// MetalFX beside the title's FidelityFX (#745): the root its main pass read its inputs
+    /// through, and the root of its output pass.
+    #[cfg(target_os = "macos")]
+    Upscale {
+        constants: super::metalfx::Constants,
+        inputs: Vec<Option<Root<B>>>,
+        root: Vec<Option<Root<B>>>,
+    },
+}
+
+impl<B: GraphicsBackend> Cmd<B> {
+    /// Counts marker visits in queue order, including repeated submissions of the recording.
+    pub(super) fn submit_barrier(&self) -> bool {
+        let barrier = matches!(self, Self::Barrier);
+        #[cfg(target_os = "macos")]
+        if barrier {
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersSubmitted, 1);
+        }
+        barrier
+    }
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1827,6 +2072,12 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 root: root.clone(),
                 sky: sky.clone(),
             },
+            #[cfg(target_os = "macos")]
+            Cmd::Upscale { constants, inputs, root } => Cmd::Upscale {
+                constants: *constants,
+                inputs: inputs.clone(),
+                root: root.clone(),
+            },
         }
     }
 }
@@ -1838,9 +2089,15 @@ struct State<B: GraphicsBackend> {
     graphics_binding: Option<Rc<Binding>>,
     compute_root: Vec<Option<Root<B>>>,
     graphics_root: Vec<Option<Root<B>>>,
+    #[cfg(target_os = "macos")]
+    compute_root_gen: u64,
+    #[cfg(target_os = "macos")]
+    graphics_root_gen: u64,
     heaps: Heaps<B>,
     targets: Targets<B>,
     vertex: BTreeMap<usize, (u64, u32)>,
+    #[cfg(target_os = "macos")]
+    vertex_gen: u64,
     index: Option<(u64, u32, bool)>,
     draw: DrawState,
 }
@@ -1946,6 +2203,8 @@ pub struct NativeList<B: GraphicsBackend> {
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
+    #[cfg(target_os = "macos")]
+    heap_work: std::cell::Cell<Option<bool>>,
     state: State<B>,
 }
 
@@ -1961,18 +2220,26 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
         NativeList {
             cmds: Vec::new(),
             notes: Vec::new(),
+            #[cfg(target_os = "macos")]
+            heap_work: std::cell::Cell::new(None),
             state: State {
                 compute: None,
                 graphics: None,
                 graphics_binding: None,
                 compute_root: Vec::new(),
                 graphics_root: Vec::new(),
+                #[cfg(target_os = "macos")]
+                compute_root_gen: 1,
+                #[cfg(target_os = "macos")]
+                graphics_root_gen: 1,
                 heaps: (None, None),
                 targets: Targets {
                     color: Vec::new(),
                     depth: None,
                 },
                 vertex: BTreeMap::new(),
+                #[cfg(target_os = "macos")]
+                vertex_gen: 1,
                 index: None,
                 draw: DrawState::default(),
             },
@@ -2037,14 +2304,27 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     #[cfg(target_os = "macos")]
     pub(super) fn take_root_table(&mut self, compute: bool, slot: usize) -> Option<Root<B>> {
-        let roots = if compute { &mut self.state.compute_root } else { &mut self.state.graphics_root };
+        let (roots, epoch) = if compute {
+            (&mut self.state.compute_root, &mut self.state.compute_root_gen)
+        } else {
+            (&mut self.state.graphics_root, &mut self.state.graphics_root_gen)
+        };
         let entry = roots.get_mut(slot)?;
-        if matches!(entry, Some(Root::Table(..))) { entry.take() } else { None }
+        if matches!(entry, Some(Root::Table(..))) {
+            *epoch += 1;
+            entry.take()
+        } else {
+            None
+        }
     }
 
     #[cfg(target_os = "macos")]
     pub(super) fn take_all_root_tables(&mut self, compute: bool) -> Vec<(usize, Rc<NativeHeap<B>>, usize)> {
-        let roots = if compute { &mut self.state.compute_root } else { &mut self.state.graphics_root };
+        let (roots, epoch) = if compute {
+            (&mut self.state.compute_root, &mut self.state.compute_root_gen)
+        } else {
+            (&mut self.state.graphics_root, &mut self.state.graphics_root_gen)
+        };
         let mut out = Vec::new();
         for (slot, entry) in roots.iter_mut().enumerate() {
             if matches!(entry, Some(Root::Table(..)))
@@ -2052,6 +2332,9 @@ impl<B: GraphicsBackend> NativeList<B> {
             {
                 out.push((slot, h, idx));
             }
+        }
+        if !out.is_empty() {
+            *epoch += 1;
         }
         out
     }
@@ -2072,34 +2355,32 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     #[cfg(target_os = "macos")]
-    fn clone_scalar_roots(roots: &[Option<Root<B>>]) -> Vec<Option<Root<B>>> {
-        roots
-            .iter()
-            .map(|r| match r {
-                None => None,
-                Some(Root::Constants(w)) => Some(Root::Constants(w.clone())),
-                Some(Root::View(a)) => Some(Root::View(*a)),
-                Some(Root::Table(..)) => {
-                    unreachable!("Root::Table must be dematerialized before off-lock snapshot")
-                }
-            })
-            .collect()
+    pub(super) fn compute_roots(&self) -> (&[Option<Root<B>>], u64) {
+        (&self.state.compute_root, self.state.compute_root_gen)
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn snapshot_compute_roots(&self) -> Vec<Option<Root<B>>> {
-        Self::clone_scalar_roots(&self.state.compute_root)
+    pub(super) fn graphics_roots(&self) -> (&[Option<Root<B>>], u64) {
+        (&self.state.graphics_root, self.state.graphics_root_gen)
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn snapshot_draw_state(&self, mesh: bool) -> DrawStateSnap<B> {
-        let vertex = if mesh {
-            Vec::new()
-        } else {
-            self.state.vertex.iter().map(|(&slot, &(addr, size))| (slot, addr, size)).collect()
-        };
-        let index = if mesh { None } else { self.state.index };
-        (Self::clone_scalar_roots(&self.state.graphics_root), vertex, index, self.state.draw)
+    pub(super) fn vertex_state(&self) -> (&BTreeMap<usize, (u64, u32)>, u64) {
+        (&self.state.vertex, self.state.vertex_gen)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn draw_state(&self, mesh: bool) -> (Option<(u64, u32, bool)>, DrawState) {
+        (if mesh { None } else { self.state.index }, self.state.draw)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn with_cmds_and_notes(&self, cmds: Vec<Cmd<B>>) -> NativeList<B> {
+        NativeList {
+            cmds,
+            notes: self.notes.clone(),
+            ..NativeList::default()
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2129,6 +2410,23 @@ impl<B: GraphicsBackend> NativeList<B> {
             merged.push(cmd);
         }
         self.cmds = merged;
+        self.heap_work.set(None);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_heap_work(&self) -> bool {
+        if let Some(has) = self.heap_work.get() {
+            return has;
+        }
+        let has = self.cmds.iter().any(|c| match c {
+            Cmd::Draw { binding: Some(b), heaps: (Some(_), _), .. } => b.bake_meta().is_heap_draw,
+            Cmd::Dispatch { pso, heaps: (Some(_), _), .. } => {
+                pso.binding.as_ref().is_some_and(|b| b.bake_meta().is_heap_draw)
+            }
+            _ => false,
+        });
+        self.heap_work.set(Some(has));
+        has
     }
 
     /// `Reset`: forget everything recorded and set.
@@ -2142,6 +2440,8 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     pub fn barrier(&mut self) {
         self.cmds.push(Cmd::Barrier);
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
     }
 
     #[cfg(target_os = "macos")]
@@ -2206,6 +2506,10 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// `SetComputeRoot32BitConstants` (the whole parameter).
     pub fn set_compute_root_constants(&mut self, slot: usize, words: &[u32]) {
+        #[cfg(target_os = "macos")]
+        {
+            self.state.compute_root_gen += 1;
+        }
         set(
             &mut self.state.compute_root,
             slot,
@@ -2216,29 +2520,46 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// `SetComputeRoot32BitConstant(s)` / `SetGraphicsRoot32BitConstant(s)` at `offset` words into
     /// the parameter: the words before it keep what was set (zero if nothing was).
     pub fn set_root_constants_at(&mut self, compute: bool, slot: usize, offset: usize, words: &[u32]) {
+        #[cfg(target_os = "macos")]
+        {
+            if compute {
+                self.state.compute_root_gen += 1;
+            } else {
+                self.state.graphics_root_gen += 1;
+            }
+        }
         let root = if compute {
             &mut self.state.compute_root
         } else {
             &mut self.state.graphics_root
         };
-        let mut all = match root.get(slot) {
-            Some(Some(Root::Constants(c))) => c.clone(),
-            _ => Vec::new(),
-        };
-        if all.len() < offset + words.len() {
-            all.resize(offset + words.len(), 0);
+        if let Some(Some(Root::Constants(all))) = root.get_mut(slot) {
+            if all.len() < offset + words.len() {
+                all.resize(offset + words.len(), 0);
+            }
+            all[offset..offset + words.len()].copy_from_slice(words);
+            return;
         }
+        let mut all = vec![0; offset + words.len()];
         all[offset..offset + words.len()].copy_from_slice(words);
         set(root, slot, Root::Constants(all));
     }
 
     /// `SetComputeRootShaderResourceView` / `UnorderedAccessView` / `ConstantBufferView`.
     pub fn set_compute_root_view(&mut self, slot: usize, address: u64) {
+        #[cfg(target_os = "macos")]
+        {
+            self.state.compute_root_gen += 1;
+        }
         set(&mut self.state.compute_root, slot, Root::View(address));
     }
 
     /// `SetComputeRootDescriptorTable`.
     pub fn set_compute_root_table(&mut self, slot: usize, heap: &Rc<NativeHeap<B>>, index: usize) {
+        #[cfg(target_os = "macos")]
+        {
+            self.state.compute_root_gen += 1;
+        }
         set(
             &mut self.state.compute_root,
             slot,
@@ -2247,6 +2568,10 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn set_graphics_root_constants(&mut self, slot: usize, words: &[u32]) {
+        #[cfg(target_os = "macos")]
+        {
+            self.state.graphics_root_gen += 1;
+        }
         set(
             &mut self.state.graphics_root,
             slot,
@@ -2265,10 +2590,18 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn set_graphics_root_view(&mut self, slot: usize, address: u64) {
+        #[cfg(target_os = "macos")]
+        {
+            self.state.graphics_root_gen += 1;
+        }
         set(&mut self.state.graphics_root, slot, Root::View(address));
     }
 
     pub fn set_graphics_root_table(&mut self, slot: usize, heap: &Rc<NativeHeap<B>>, index: usize) {
+        #[cfg(target_os = "macos")]
+        {
+            self.state.graphics_root_gen += 1;
+        }
         set(
             &mut self.state.graphics_root,
             slot,
@@ -2452,9 +2785,19 @@ impl<B: GraphicsBackend> NativeList<B> {
         &self.state.targets.color
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn depth_target(&self) -> Option<&Rc<B::Texture>> {
+        self.state.targets.depth.as_ref()
+    }
+
     /// `ClearRenderTargetView`. shortcut: each clear is a render pass of its own (load action
     /// clear); folding it into the following draws' pass saves one pass per clear.
     pub fn clear_render_target(&mut self, target: &Rc<B::Texture>, color: [f32; 4]) {
+        self.clear_render_target_exact(target, color.map(f64::from));
+    }
+
+    /// The same, to a clear colour in doubles: an integer target's 32-bit values exactly.
+    pub fn clear_render_target_exact(&mut self, target: &Rc<B::Texture>, color: [f64; 4]) {
         self.cmds.push(Cmd::Clear {
             color: Some((target.clone(), color)),
             depth: None,
@@ -2466,6 +2809,15 @@ impl<B: GraphicsBackend> NativeList<B> {
         &mut self,
         target: &Rc<B::Texture>,
         color: [f32; 4],
+        rects: &[ClearRect],
+    ) {
+        self.clear_render_target_rects_exact(target, color.map(f64::from), rects);
+    }
+
+    pub fn clear_render_target_rects_exact(
+        &mut self,
+        target: &Rc<B::Texture>,
+        color: [f64; 4],
         rects: &[ClearRect],
     ) {
         self.cmds.push(Cmd::Clear {
@@ -2510,6 +2862,13 @@ impl<B: GraphicsBackend> NativeList<B> {
         self.state.draw.stencil_ref = reference;
     }
 
+    /// `OMSetSampleMaskX`: the single-sample Metal target uses sample 0 of each pixel.
+    #[cfg(target_os = "macos")]
+    pub fn set_sample_mask(&mut self, mask: u64) {
+        let pixels = (0..4).fold(0, |bits, pixel| bits | (((mask >> (16 * pixel)) & 1) as u8) << pixel);
+        self.state.draw.quad_sample_mask = (pixels != 0xf).then_some(pixels);
+    }
+
     /// `OMSetBlendFactor`.
     pub fn set_blend_factor(&mut self, factor: [f32; 4]) {
         self.state.draw.blend_factor = factor;
@@ -2522,11 +2881,17 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// `IASetVertexBuffers` for one slot with its `SizeInBytes`.
     pub fn set_vertex_buffer_sized(&mut self, slot: usize, address: u64, size: u32) {
-        if address == 0 || size == 0 {
-            self.state.vertex.remove(&slot);
+        let changed = if address == 0 || size == 0 {
+            self.state.vertex.remove(&slot).is_some()
         } else {
-            self.state.vertex.insert(slot, (address, size));
+            self.state.vertex.insert(slot, (address, size)) != Some((address, size))
+        };
+        #[cfg(target_os = "macos")]
+        if changed {
+            self.state.vertex_gen += 1;
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = changed;
     }
 
     /// The address bound as vertex buffer `slot`, if any (for the target trace).
@@ -2745,6 +3110,27 @@ mod cap_tests {
         l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
         l.set_index_buffer(0x1000, true);
         l
+    }
+
+    #[test]
+    fn quad_sample_mask_is_captured_per_draw_and_reset_with_the_list() {
+        let mut l = list();
+        l.set_sample_mask(0x0000_ffff_0000_ffff);
+        l.draw_instanced(3, 1, 0, 0).unwrap();
+        l.set_sample_mask(0xffff_0000_ffff_0000);
+        l.draw_indexed_instanced(3, 1, 0, 0, 0).unwrap();
+        l.set_sample_mask(0x0002_0002_0002_0002);
+        l.dispatch_mesh(1, 1, 1).unwrap();
+        l.set_sample_mask(u64::MAX);
+        l.draw_instanced(3, 1, 0, 0).unwrap();
+        let masks: Vec<_> = l.cmds.iter().map(|cmd| match cmd {
+            Cmd::Draw { state, .. } => state.quad_sample_mask,
+            _ => panic!("expected a draw"),
+        }).collect();
+        assert_eq!(masks, [Some(0b0101), Some(0b1010), Some(0), None]);
+        l.set_sample_mask(0);
+        l.reset();
+        assert_eq!(l.state.draw.quad_sample_mask, None);
     }
 
     #[test]

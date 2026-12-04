@@ -1,15 +1,10 @@
 //! The thread environment block title code expects at `gs:`.
 //!
 //! Title code reads `gs:[0x30]` (TEB self), `gs:[0x58]` (the thread's static
-//! TLS array), `gs:[0x60]` (the PEB), `gs:[0x10]` (stack limit) and so on. A
-//! macOS x86-64 process, Rosetta included, keeps pthread's thread-specific
-//! data at `gs:` instead, and slots 11 and 12 of it (our `0x58` and `0x60`)
-//! belong to libSystem's own keys. So each thread has two GS bases: the
-//! host's, while host code runs, and this TEB, while title code runs. The
-//! bridge (`bridge.rs`) swaps them with the `thread_fast_set_cthread_self`
-//! machdep call at every crossing, which Rosetta supports (about 190 ns
-//! each way on an M-series Mac). `docs/native-host.md` has the numbers and
-//! the alternatives.
+//! TLS array), `gs:[0x60]` (the PEB), `gs:[0x10]` (stack limit) and so on.
+//! Recompiled code (`baremetal-rt`) keeps the guest GS base per thread and
+//! points it at this TEB; the host's own thread state is untouched.
+//! `docs/native-host.md` has the layout.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
@@ -29,18 +24,9 @@ pub const OFF_PEB: usize = 0x60;
 pub const OFF_LAST_ERROR: usize = 0x68;
 pub const OFF_TLS_SLOTS: usize = 0x1480;
 pub const TLS_SLOT_COUNT: usize = 64;
-/// Ours, in the part of the block Windows leaves unused: the thread's host
-/// GS base, which the bridge swaps back to.
-pub const OFF_HOST_TSD: usize = 0x1F00;
-/// Ours too: what the bridge writes while a thread is in a host call, for
-/// the thread dump (`dump.rs`): the target (0 when in title code), the
-/// title's return address, the stub's context word and the bridge's `rbp`.
-pub const OFF_IN_HOST: usize = 0x1F10;
-pub const OFF_IN_HOST_RET: usize = 0x1F18;
-pub const OFF_IN_HOST_CTX: usize = 0x1F20;
-pub const OFF_IN_HOST_RBP: usize = 0x1F28;
-/// Emergency exception-dispatch stack `[OFF_EMERGENCY_LIMIT, OFF_EMERGENCY_BASE)` used when a
-/// title fault occurs with `rsp` outside `[OFF_STACK_LIMIT, OFF_STACK_BASE)`.
+/// Ours, in the part of the block Windows leaves unused: the emergency exception-dispatch
+/// stack `[OFF_EMERGENCY_LIMIT, OFF_EMERGENCY_BASE)` used when a title fault occurs with
+/// `rsp` outside `[OFF_STACK_LIMIT, OFF_STACK_BASE)`.
 pub const OFF_EMERGENCY_BASE: usize = 0x1F30;
 pub const OFF_EMERGENCY_LIMIT: usize = 0x1F38;
 const EMERGENCY_STACK_SIZE: usize = 256 << 10;
@@ -51,8 +37,6 @@ const OFF_PEB_IMAGE_BASE: usize = 0x10;
 
 struct LiveThread {
     teb: usize,
-    port: super::threadctl::ThreadPort,
-    tid: u32,
     tls_array: usize,
     /// TLS blocks allocated after this thread started (for late-loaded DLLs),
     /// freed when its TEB is dropped.
@@ -62,15 +46,6 @@ struct LiveThread {
 /// Every live thread with a TEB. Lock order with `TLS_MODULES`: always lock
 /// `TLS_MODULES` before `LIVE`.
 static LIVE: Mutex<Vec<LiveThread>> = Mutex::new(Vec::new());
-
-/// The threads that have a TEB now (for the thread dump).
-pub fn live_threads() -> Vec<(usize, super::threadctl::ThreadPort, u32)> {
-    LIVE.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|t| (t.teb, t.port, t.tid))
-        .collect()
-}
 
 static TLS_MODULES: Mutex<Vec<TlsTemplate>> = Mutex::new(Vec::new());
 static PEB: AtomicUsize = AtomicUsize::new(0);
@@ -141,14 +116,13 @@ struct ThreadTeb {
     teb: *mut u8,
     emergency_stack: *mut u8,
     tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]>,
+    /// Initial TLS blocks and, on the lifted path, the guest stack.
     blocks: Vec<(*mut u8, Layout)>,
 }
 
 impl ThreadTeb {
     /// Builds the calling thread's TEB. Must run with the host GS base.
     fn new() -> ThreadTeb {
-        #[cfg(target_arch = "x86_64")]
-        super::seh::install();
         let layout = Layout::from_size_align(TEB_SIZE, 0x1000).expect("layout");
         // SAFETY: a non-zero layout.
         let teb = unsafe { alloc_zeroed(layout) };
@@ -167,7 +141,7 @@ impl ThreadTeb {
             tls_array[i].store(block as usize, Ordering::Relaxed);
             blocks.push((block, layout));
         }
-        let (top, size) = guest_stack_bounds();
+        let (top, size) = alloc_guest_stack(&mut blocks);
         let put = |off: usize, v: usize| {
             // SAFETY: inside the TEB block.
             unsafe { teb.add(off).cast::<usize>().write(v) }
@@ -182,16 +156,12 @@ impl ThreadTeb {
         );
         put(OFF_TLS_ARRAY, tls_array.as_ptr() as usize);
         put(OFF_PEB, peb());
-        #[cfg(target_arch = "x86_64")]
-        put(OFF_HOST_TSD, host_tsd_base());
         put(OFF_EMERGENCY_BASE, emergency_stack as usize + EMERGENCY_STACK_SIZE);
         put(OFF_EMERGENCY_LIMIT, emergency_stack as usize);
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(LiveThread {
                 teb: teb as usize,
-                port: super::threadctl::ThreadPort::current(),
-                tid: baremetal_platform::thread::current_id(),
                 tls_array: tls_array.as_ptr() as usize,
                 late_blocks: Vec::new(),
             });
@@ -267,66 +237,15 @@ pub fn tls_slots() -> *mut usize {
     unsafe { current().add(OFF_TLS_SLOTS).cast() }
 }
 
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
-    fn pthread_self() -> usize;
-    fn pthread_get_stackaddr_np(thread: usize) -> usize;
-    fn pthread_get_stacksize_np(thread: usize) -> usize;
-}
-
-/// Top of the stack and its size.
-#[cfg(target_arch = "x86_64")]
-fn stack_bounds() -> (usize, usize) {
-    // SAFETY: queries about the calling thread.
-    unsafe {
-        let me = pthread_self();
-        (pthread_get_stackaddr_np(me), pthread_get_stacksize_np(me))
-    }
-}
-
-/// The stack title code runs on. Under Rosetta it is the thread's own; the arm64 host runs lifted
-/// code on a separate guest stack (`baremetal-rt`), which this allocates: lazily committed, never freed.
-#[cfg(target_arch = "x86_64")]
-fn guest_stack_bounds() -> (usize, usize) {
-    stack_bounds()
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn guest_stack_bounds() -> (usize, usize) {
+/// Lifted code uses a separate stack, owned by the thread along with its TEB.
+fn alloc_guest_stack(blocks: &mut Vec<(*mut u8, Layout)>) -> (usize, usize) {
     const GUEST_STACK: usize = 16 << 20;
     let layout = Layout::from_size_align(GUEST_STACK, 0x4000).expect("layout");
-    // SAFETY: a non-zero layout; leaked on purpose (the TEB's stack bounds point into it).
-    let lo = unsafe { alloc_zeroed(layout) } as usize;
-    assert!(lo != 0, "out of memory for a guest stack");
-    (lo + GUEST_STACK, GUEST_STACK)
-}
-
-/// Reads `gs:[8 * slot]` of the host's thread-specific data.
-#[cfg(target_arch = "x86_64")]
-fn gs_slot(slot: usize) -> usize {
-    let value: usize;
-    // SAFETY: slots below 16 exist in every pthread's TSD.
-    unsafe {
-        std::arch::asm!("mov {}, gs:[{}]", out(reg) value, in(reg) slot * 8, options(nostack, readonly))
-    };
-    value
-}
-
-/// The calling thread's host GS base: the address of the pthread's
-/// thread-specific data, whose first word is `pthread_self()`.
-///
-/// The TSD array sits inside the pthread structure at an offset that differs
-/// between macOS versions (and the structure holds other words equal to
-/// itself), so each candidate has to match the first words read through GS.
-#[cfg(target_arch = "x86_64")]
-fn host_tsd_base() -> usize {
-    let me = gs_slot(0);
-    (0..0x400)
-        .step_by(8)
-        .map(|off| me + off)
-        // SAFETY: inside the pthread structure, which is larger than 0x400 bytes.
-        .find(|&p| (0..12).all(|i| unsafe { (p as *const usize).add(i).read() } == gs_slot(i)))
-        .expect("cannot locate the pthread TSD base")
+    // SAFETY: a nonzero layout. ThreadTeb::drop frees it after removing the thread from LIVE.
+    let lo = unsafe { alloc_zeroed(layout) };
+    assert!(!lo.is_null(), "out of memory for a guest stack");
+    blocks.push((lo, layout));
+    (lo as usize + GUEST_STACK, GUEST_STACK)
 }
 
 #[cfg(test)]

@@ -610,8 +610,7 @@ fn a_converted_mesh_program_with_run_time_parameters_is_valid_ir() {
     ]);
     let ms = translate(HwStage::Vs, &words);
     assert_eq!(ms.stage, HwStage::Ms);
-    let Ok(msc) = baremetal_metal::msc::Msc::try_open_default() else {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    let Some(msc) = baremetal_metal::msc::converter_for_test() else {
         return;
     };
     let tool = |name: &str| {
@@ -1434,7 +1433,7 @@ mod over_limit {
         let passes: Vec<&HostShader> = l.passes.iter().map(|p| &**p).collect();
         let ps = l.pixel.as_deref().unwrap();
         let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
-        let mut made = |t: &mut Title<Metal>, passes: &[&HostShader]| match t.render_pipe_passes(passes[0], &passes[1..], Some(ps), &state, "passes") {
+        let made = |t: &mut Title<Metal>, passes: &[&HostShader]| match t.render_pipe_passes(passes[0], &passes[1..], Some(ps), &state, "passes") {
             Pipe::Render(pso, _) => pso.mesh_passes(),
             _ => panic!("{:?}", t.shaders),
         };

@@ -13,8 +13,24 @@ pub struct RootArgs(pub Vec<u8>);
 
 impl RootArgs {
     pub fn constants(mut self, words: &[u32]) -> Self {
-        words.iter().for_each(|w| self.0.extend(w.to_le_bytes()));
+        self.0.reserve(words.len() * 4);
+        words.iter().for_each(|w| self.0.extend_from_slice(&w.to_le_bytes()));
         self
+    }
+
+    /// Appends `dwords` zeroed root-constant dwords and returns their byte offset, for a caller
+    /// that writes them in place with [`Self::set_dword`] (no scratch vector, no second copy).
+    pub fn zeroed_dwords(&mut self, dwords: usize) -> usize {
+        let at = self.0.len();
+        self.0.resize(at + dwords * 4, 0);
+        at
+    }
+
+    /// Writes dword `index` of the block [`Self::zeroed_dwords`] put at byte offset `at`.
+    /// Panics if `index` lies past the end of the arguments.
+    pub fn set_dword(&mut self, at: usize, index: usize, value: u32) {
+        let from = at + index * 4;
+        self.0[from..from + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     /// A root view (SRV, UAV or CBV): a GPU address, 8-byte aligned.
@@ -65,6 +81,8 @@ pub struct HeapRange {
     pub end: usize,
     pub writes: bool,
     pub fragment: bool,
+    /// The legacy span of all pool-pair entries, used for residency and conservative ordering.
+    pub pool_pairs: bool,
 }
 
 /// Which entries of `Heaps::resource` a draw or dispatch may reach when residency sets are off.
@@ -78,6 +96,12 @@ pub struct HeapAccess<'a> {
     pub all_writes: bool,
     /// Statically bounded entry ranges accessed by the command's stages.
     pub ranges: &'a [HeapRange],
+    /// Every bounded heap access resolved to a range during submit preparation.
+    pub ranges_complete: bool,
+    /// This command can access GPU-translated descriptor slots.
+    pub guest_descriptors: bool,
+    /// The compute shader is known to use only buffers and samplers, even at dynamic heap indices.
+    pub buffer_only: bool,
 }
 
 impl Default for HeapAccess<'_> {
@@ -86,7 +110,26 @@ impl Default for HeapAccess<'_> {
             all_stages: STAGE_FIRST | STAGE_FRAGMENT,
             all_writes: true,
             ranges: &[],
+            ranges_complete: false,
+            guest_descriptors: false,
+            buffer_only: false,
         }
+    }
+}
+
+/// A recorded title barrier may be elided if the backend can prove independence. A required
+/// boundary (such as an implicit list boundary) takes precedence when several markers coalesce.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BarrierBefore {
+    #[default]
+    None,
+    Title,
+    Required,
+}
+
+impl BarrierBefore {
+    pub fn is_set(self) -> bool {
+        self != Self::None
     }
 }
 
@@ -100,6 +143,8 @@ pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
     pub resources: Vec<&'a B::Buffer>,
     pub heaps: Heaps<'a, B>,
     pub heap_access: HeapAccess<'a>,
+    /// Bound root-view heap slots and their write flags, when every pool-pair index is known.
+    pub root_heap_views: Option<Vec<(usize, bool)>>,
     pub groups: [usize; 3],
     pub threads_per_group: [usize; 3],
     /// `ExecuteIndirect`: the group counts are read on the GPU from this title address (three
@@ -110,8 +155,8 @@ pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
     /// The record runs only if the index is below the count, which the GPU reads when it runs.
     pub count: Option<(&'a B::Buffer, *const u8, u32)>,
     /// Whether the title recorded a barrier or pipeline sync since the previous dispatch of this
-    /// pass (false on the first dispatch of a pass and on records 1..n of one `ExecuteIndirect`).
-    pub barrier_before: bool,
+    /// pass, or the host placed an implicit list boundary here.
+    pub barrier_before: BarrierBefore,
 }
 
 /// The descriptor heaps a draw or dispatch binds (`SetDescriptorHeaps`): slot 0 and slot 1.
@@ -167,9 +212,6 @@ pub trait ComputeBackend {
         released.store(true, std::sync::atomic::Ordering::Release);
         Ok(buf)
     }
-    /// Lets go of backend objects retained for command buffers that have since finished, so their
-    /// deallocators can run even when no new submission is made.
-    fn reclaim_completed(&self) {}
     /// A buffer over `len` bytes (a multiple of 64 KiB) that no single mapping holds: zero-filled
     /// memory in which each piece `(at, src, n)` (64 KiB multiples) shows the `n` bytes mapped at
     /// `src`, the same physical pages and not a copy, at offset `at`. Returns the buffer and
@@ -180,6 +222,12 @@ pub trait ComputeBackend {
     /// views across them).
     fn wrap_title_span(&self, _len: usize, _pieces: &[(usize, *mut u8, usize)]) -> Result<(Self::Buffer, *mut u8), String> {
         Err("this backend wraps single mappings only".into())
+    }
+    /// Wrap a transient title-address alias `ptr..ptr+len` (page-aligned) without copying: unlike
+    /// [`Self::wrap_title_memory`] for long-lived physical-page pools, aliases stay encoder-named
+    /// instead of joining a queue residency set so each command buffer retains them directly.
+    fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String> {
+        self.wrap_title_memory(ptr, len)
     }
     /// The bytes of GPU memory the device holds for this process now, where the backend knows
     /// (Metal's `currentAllocatedSize`), for memory measurements.
@@ -196,6 +244,9 @@ pub trait ComputeBackend {
     fn work_done(&self, _mark: u64) -> bool {
         true
     }
+    /// Lets go of backend objects retained for command buffers that have since finished, so their
+    /// deallocators can run even when no new submission is made.
+    fn reclaim_completed(&self) {}
     /// Whether [`Self::note_fill`] keeps what it is told (`BAREMETAL_TRACE_GATE=1` on Metal).
     fn traces_fills(&self) -> bool {
         false
@@ -249,4 +300,10 @@ pub trait ComputeBackend {
     fn completed(&self, fence: &Self::Fence) -> u64;
     /// Block until the fence reaches `value`; false on timeout.
     fn wait(&self, fence: &Self::Fence, value: u64, timeout_ms: u64) -> bool;
+    /// A closure that blocks the calling thread for up to `timeout_ms` until the fence reaches
+    /// `value` (true when it did), usable after the caller let go of the backend and its lock;
+    /// `None` when the backend can only be polled (the default).
+    fn blocker(&self, _fence: &Self::Fence, _value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        None
+    }
 }

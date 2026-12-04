@@ -3,7 +3,7 @@
 //! The lifted C units plus the runtime (`rt_host.c`) are built into a dylib. This crate loads that dylib
 //! into the current process, maps the PE image where the lifted code expects it (`IMG`), applies the base
 //! relocations, writes an import thunk into every IAT slot, and runs exports natively on the calling
-//! thread. There is no Rosetta, no `gs:` segment and no calling-convention bridge: a lifted call through an
+//! thread. There is no `gs:` segment and no calling-convention bridge: a lifted call through an
 //! IAT slot lands in the runtime's dispatcher, which marshals the Windows x64 arguments out of the lifted
 //! `Cpu` struct and calls an ordinary `extern "C"` Rust function. See `docs/recompiler.md`, "Native arm64 host".
 //!

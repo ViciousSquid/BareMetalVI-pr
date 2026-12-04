@@ -1,8 +1,8 @@
 //! The switch registry's tools: `docs/switches.md` from the table in
 //! `crates/baremetal-core/src/switches/list.rs`, and a check that code and docs agree with it.
 //!
-//! The check only warns for now (#513): open pull requests add switches the table does not have
-//! yet, and reads move to the registry crate by crate.
+//! The check fails on any disagreement (#22): a name code or a script reads that the table lacks,
+//! an entry nothing reads, or a stale page.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -29,6 +29,18 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
     (
         "BAREMETAL_SHADER_SOURCE_HASH",
         "build.rs passes it to env! at compile time",
+    ),
+    (
+        "BAREMETAL_GIT_BRANCH",
+        "build.rs passes it to env! at compile time",
+    ),
+    (
+        "BAREMETAL_EMBEDDED_SETTINGS",
+        "a C preprocessor define build.rs passes to launcher_settings.m, not an environment variable",
+    ),
+    (
+        "BAREMETAL_TEST_EXPLICIT_MUTE_CHILD",
+        "a variable the CoreAudio mute test sets for its own child process",
     ),
     (
         "BAREMETAL_X",
@@ -72,8 +84,21 @@ pub fn write(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `cargo xtask switches --check`: prints a warning for each disagreement. Returns how many.
-pub fn check(root: &Path, verbose: bool) -> Result<usize> {
+/// Names of the approved default-on switches ([`switches::APPROVED`]), in its order.
+fn seeded_names() -> impl Iterator<Item = &'static str> {
+    switches::APPROVED.iter().map(|s| s.name)
+}
+
+/// `cargo xtask switches --seeded`: prints each default-on seeded switch name, one per line.
+pub fn seeded() -> Result<()> {
+    for name in seeded_names() {
+        println!("{name}");
+    }
+    Ok(())
+}
+
+/// `cargo xtask switches --check`: prints a warning for each disagreement, and fails if there is one.
+pub fn check(root: &Path, verbose: bool) -> Result<()> {
     let mut warnings = 0;
     let mut warn = |text: String| {
         println!("warning: {text}");
@@ -103,20 +128,32 @@ pub fn check(root: &Path, verbose: bool) -> Result<usize> {
     // Entries nothing reads.
     for s in switches::ALL {
         let short = &s.name["BAREMETAL_".len()..];
-        if !code.literals.contains_key(s.name) && !code.registry_uses.contains(short) {
+        if !code.literals.contains_key(s.name)
+            && !code.registry_uses.contains(short)
+            && !code.script_reads.contains(s.name)
+        {
             warn(format!(
                 "{} is in the registry but no code reads it",
                 s.name
             ));
         }
     }
-    // Names in docs and scripts that are neither switches nor known non-switches.
+    // Names in docs, scripts and launcher files that are neither switches nor known non-switches.
+    // Other Markdown may name a retired switch in a history note, so it only gets a note.
     for (name, sites) in scan_text(root)? {
-        if !known.contains(name.as_str()) && !not_switches.contains(name.as_str()) {
+        if known.contains(name.as_str()) || not_switches.contains(name.as_str()) {
+            continue;
+        }
+        if sites.iter().any(|file| must_name_switches(file)) {
             warn(format!(
                 "{name} is named in {} but is not a switch",
                 sites.join(", ")
             ));
+        } else {
+            println!(
+                "note: {name} is named in {} but is not a switch",
+                sites.join(", ")
+            );
         }
     }
 
@@ -142,23 +179,36 @@ pub fn check(root: &Path, verbose: bool) -> Result<usize> {
         "switch check: {warnings} warning(s), {} switches in the registry",
         switches::ALL.len()
     );
-    Ok(warnings)
+    anyhow::ensure!(
+        warnings == 0,
+        "the switch registry disagrees with the code or docs: register each name in {TABLE}list.rs \
+         (or list a name that is not a switch in xtask/src/switches.rs), then run `cargo xtask switches`"
+    );
+    Ok(())
 }
 
-/// What the `.rs` files say about switches.
+/// What the source files (`.rs`, `.c`, `.h`, `.m`) and scripts (`.sh`) say about switches.
 struct Code {
     /// Each exact `"BAREMETAL_X"` string, with the `file:line`s that hold it.
     literals: BTreeMap<String, Vec<String>>,
     /// Each `NAME` that code reaches as `switches::NAME`.
     registry_uses: BTreeSet<String>,
+    /// Each `$BAREMETAL_X` or `${BAREMETAL_X...}` a script expands.
+    script_reads: BTreeSet<String>,
 }
 
 fn scan_code(root: &Path) -> Result<Code> {
     let mut code = Code {
         literals: BTreeMap::new(),
         registry_uses: BTreeSet::new(),
+        script_reads: BTreeSet::new(),
     };
-    for file in tracked(root, &["*.rs"])? {
+    for file in tracked(root, &["*.sh"])? {
+        if let Ok(text) = std::fs::read_to_string(root.join(&file)) {
+            code.script_reads.extend(shell_reads(&text));
+        }
+    }
+    for file in tracked(root, &["*.rs", "*.c", "*.h", "*.m"])? {
         // The table, and this file, whose tests hold made-up names.
         if file.starts_with(TABLE) || file == "xtask/src/switches.rs" {
             continue;
@@ -182,10 +232,28 @@ fn scan_code(root: &Path) -> Result<Code> {
     Ok(code)
 }
 
-/// `BAREMETAL_*` names in Markdown files and scripts, with the files that name them.
+/// Whether every `BAREMETAL_*` name in `file` must be a switch: anything but Markdown, plus the
+/// README, the skills (CONTRIBUTING.md, "Docs") and the switch notes.
+fn must_name_switches(file: &str) -> bool {
+    !file.ends_with(".md")
+        || file == "README.md"
+        || file.starts_with(".claude/skills/")
+        || file.starts_with(NOTES)
+}
+
+/// `BAREMETAL_*` names in Markdown files, scripts, config, the launcher's Swift and its presets,
+/// with the files that name them.
 fn scan_text(root: &Path) -> Result<BTreeMap<String, Vec<String>>> {
     let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for file in tracked(root, &["*.md", "*.sh", "*.toml", "*.yml"])? {
+    let specs = [
+        "*.md",
+        "*.sh",
+        "*.toml",
+        "*.yml",
+        "*.swift",
+        "apps/macos-launcher/presets/*.json",
+    ];
+    for file in tracked(root, &specs)? {
         if file == DOC {
             continue;
         }
@@ -235,6 +303,44 @@ fn names_in(text: &str) -> Vec<String> {
         at = end.max(start + 1);
     }
     out
+}
+
+/// Each `BAREMETAL_X` a script reads, outside `#` comments: `$BAREMETAL_X`, `${BAREMETAL_X...}`,
+/// `${#BAREMETAL_X}`, `$((BAREMETAL_X))` and `[[ -v BAREMETAL_X ]]`.
+fn shell_reads(text: &str) -> Vec<String> {
+    text.lines()
+        .flat_map(|line| shell_line_reads(shell_code(line)))
+        .collect()
+}
+
+/// The line without its `#` comment: a `#` that starts a word (`${#X}` and `$#` stay).
+/// shortcut: a ` #` inside quotes is taken for a comment; harmless, it only hides reads after it.
+fn shell_code(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    (0..bytes.len())
+        .find(|&i| bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+        .map_or(line, |i| &line[..i])
+}
+
+fn shell_line_reads(line: &str) -> Vec<String> {
+    line.match_indices("BAREMETAL_")
+        .filter(|(at, _)| {
+            let before = &line[..*at];
+            ["$", "${", "${#", "-v "]
+                .iter()
+                .any(|p| before.ends_with(p))
+                || before.trim_end().ends_with("$((")
+        })
+        .map(|(at, _)| {
+            let rest = &line[at..];
+            let len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+                .count();
+            rest[..len].trim_end_matches('_').to_owned()
+        })
+        .filter(|name| name.len() > "BAREMETAL_".len())
+        .collect()
 }
 
 /// The exact string literals `"BAREMETAL_X"` (also `c"BAREMETAL_X"`) on one line of code.
@@ -567,6 +673,75 @@ mod tests {
     }
 
     #[test]
+    fn scripts_read_expansions_only() {
+        assert_eq!(
+            shell_reads(
+                r#"if [[ ${BAREMETAL_A:-1} != 0 ]]; then f "$BAREMETAL_B"; fi; export BAREMETAL_C=1"#
+            ),
+            ["BAREMETAL_A", "BAREMETAL_B"]
+        );
+        assert_eq!(
+            shell_reads("n=${#BAREMETAL_D} m=$(( BAREMETAL_E + 1 )); [[ -v BAREMETAL_F ]]\n"),
+            ["BAREMETAL_D", "BAREMETAL_E", "BAREMETAL_F"]
+        );
+        assert!(shell_reads("# uses $BAREMETAL_G\nf # and ${BAREMETAL_H}").is_empty());
+    }
+
+    /// The check fails on a name that code reads but the registry lacks (#22): a throwaway git
+    /// repository whose only file reads every registered switch passes, and one more read fails it.
+    #[test]
+    fn an_unregistered_read_fails_the_check() {
+        /// Removes the throwaway repository even when an assert panics.
+        struct TempRepo(std::path::PathBuf);
+        impl Drop for TempRepo {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let repo =
+            TempRepo(std::env::temp_dir().join(format!("xtask-switches-{}", std::process::id())));
+        let root = repo.0.clone();
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let reads: String = switches::ALL
+            .iter()
+            .map(|s| format!("switches::{};\n", &s.name["BAREMETAL_".len()..]))
+            .collect();
+        std::fs::write(root.join("reads.rs"), &reads).unwrap();
+        std::fs::write(root.join(DOC), page(&root).unwrap()).unwrap();
+        git(&["add", "-A"]);
+        assert!(check(&root, false).is_ok());
+
+        // A history note in a doc may name a retired switch; the README may not (CONTRIBUTING.md).
+        std::fs::write(
+            root.join("docs/history.md"),
+            "BAREMETAL_RETIRED was removed in #1\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        assert!(check(&root, false).is_ok());
+        std::fs::write(root.join("README.md"), "Set BAREMETAL_RETIRED=1\n").unwrap();
+        git(&["add", "-A"]);
+        assert!(check(&root, false).is_err());
+        std::fs::remove_file(root.join("README.md")).unwrap();
+        git(&["add", "-A"]);
+
+        let unregistered = format!("{reads}std::env::var(\"BAREMETAL_NOT_IN_THE_REGISTRY\");\n");
+        std::fs::write(root.join("reads.rs"), unregistered).unwrap();
+        assert!(check(&root, false).is_err());
+    }
+
+    #[test]
     fn note_files_name_their_switch() {
         assert_eq!(
             note_switch("docs/switches/BUFFER_FAST.md").as_deref(),
@@ -591,6 +766,16 @@ mod tests {
                 switches::find(name).is_none(),
                 "{name} is both a switch and not one"
             );
+        }
+    }
+
+    #[test]
+    fn seeded_names_match_registry() {
+        let names: Vec<&str> = seeded_names().collect();
+        assert_eq!(names.len(), switches::APPROVED.len());
+        for (name, sw) in names.iter().zip(switches::APPROVED) {
+            assert_eq!(*name, sw.name);
+            assert!(name.starts_with("BAREMETAL_"));
         }
     }
 }

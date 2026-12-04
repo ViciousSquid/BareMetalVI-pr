@@ -3,7 +3,7 @@
 //! Each switch is one entry in [`list`]: its name, the kind of value it takes, what unset means,
 //! the part of the program it changes, its status, the rule that decides whether it is on, and a
 //! one-line purpose. `cargo xtask switches` writes `docs/switches.md` from this table, and
-//! `cargo xtask switches --check` lists names that code reads but the table lacks.
+//! `cargo xtask switches --check` fails on names that code reads but the table lacks.
 //!
 //! The [`Rule`] of each entry records how the code reads the switch today, quirks included: the
 //! code base has grown several rules for "on" (#513). Reading a switch through [`Switch::on`] keeps
@@ -120,6 +120,13 @@ impl Switch {
         std::env::var_os(self.name)
     }
 
+    /// The value in the environment, else [`Switch::default`]: for a [`Rule::Value`] switch with a
+    /// real default (`1`, `water`, `1024`), what the code runs with.
+    pub fn value(&self) -> String {
+        self.var_os()
+            .map_or_else(|| self.default.to_owned(), |v| v.to_string_lossy().into_owned())
+    }
+
     /// Whether the variable is set, to any value.
     pub fn is_set(&self) -> bool {
         std::env::var_os(self.name).is_some()
@@ -178,6 +185,16 @@ pub fn find(name: &str) -> Option<&'static Switch> {
     ALL.iter().find(|s| &s.name["BAREMETAL_".len()..] == full)
 }
 
+/// The owner's approved default-on switches of 2 December (#824, #944, foxhound water fixes): each
+/// is on with nothing set and off with `=0`. The weekly kill-switch sweep (#56) turns each off in turn.
+pub const APPROVED: &[&Switch] = &[
+    &list::SUBMIT_THREAD, &list::PROBES_ASYNC, &list::AMBIENT_FAST, &list::HANDLES_RWLOCK,
+    &list::ENSURE_MEMO, &list::BAKE_HELD_ONCE, &list::COMPUTE_HAZARD_SAME_PIPE_FREE, &list::QUICK_RUN,
+    &list::ENTRIES_PAGE_LIVE, &list::NOTE_WRITTEN_MEMO, &list::FAST_HASH, &list::NAMES_ONCE_A_FRAME,
+    &list::TEXTURE_BACK, &list::LDS_FIRST_INIT, &list::SHADER_WIDE_LOOP_EXITS,
+    &list::SHADER_WATER_TILE_LIGHTING, &list::UNORDERED_NOW_KB, &list::SHADER_OPT,
+];
+
 /// Declares the registry: one `const` per switch and [`ALL`].
 ///
 /// `NAME: Kind = "default", Scope, Status, Rule, "purpose"` with an optional
@@ -210,6 +227,59 @@ pub(crate) use switches;
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// The owner's approved speed and water switches of 2 December (#824, #944, foxhound water
+    /// fixes): on with nothing set, off with `=0`. The read sites go through [`Switch::on`] or
+    /// [`Switch::value`], so tests, examples and tools see the same defaults as the program.
+    #[test]
+    fn approved_switches_are_on_by_default_and_zero_turns_them_off() {
+        use list::*;
+        let on_off: [&Switch; 8] = [
+            &SUBMIT_THREAD, &PROBES_ASYNC, &AMBIENT_FAST, &HANDLES_RWLOCK,
+            &COMPUTE_HAZARD_SAME_PIPE_FREE, &LDS_FIRST_INIT, &SHADER_WIDE_LOOP_EXITS,
+            &SHADER_WATER_TILE_LIGHTING,
+        ];
+        let zero = Some(OsStr::new("0"));
+        for s in on_off {
+            assert_eq!(s.rule, Rule::UnlessZero, "{}", s.name);
+            assert!(s.on_for(None) && !s.on_for(zero), "{}", s.name);
+        }
+        // Each read site takes its default as the on value and `0` as off.
+        let valued: [(&Switch, &str); 10] = [
+            (&ENSURE_MEMO, "1"), (&BAKE_HELD_ONCE, "1"), (&QUICK_RUN, "1"),
+            (&ENTRIES_PAGE_LIVE, "1"), (&NOTE_WRITTEN_MEMO, "1"), (&FAST_HASH, "1"),
+            (&NAMES_ONCE_A_FRAME, "1"), (&TEXTURE_BACK, "water"), (&UNORDERED_NOW_KB, "1024"),
+            (&SHADER_OPT, "1024"),
+        ];
+        for (s, on) in valued {
+            assert_eq!((s.rule, s.default), (Rule::Value, on), "{}", s.name);
+        }
+        let mut tested: Vec<&str> =
+            on_off.iter().map(|s| s.name).chain(valued.iter().map(|(s, _)| s.name)).collect();
+        let mut approved: Vec<&str> = APPROVED.iter().map(|s| s.name).collect();
+        tested.sort_unstable();
+        approved.sort_unstable();
+        assert_eq!(approved, tested, "APPROVED lists exactly the switches checked here");
+    }
+
+    #[test]
+    fn value_falls_back_to_the_default() {
+        let value = Switch {
+            name: "BAREMETAL_TEST_REGISTRY_VALUE",
+            kind: Kind::Int,
+            default: "1024",
+            rule: Rule::Value,
+            ..switch_for_tests()
+        };
+        // SAFETY: no other test or thread reads this variable.
+        unsafe {
+            std::env::remove_var(value.name);
+            assert_eq!(value.value(), "1024");
+            std::env::set_var(value.name, "0");
+            assert_eq!(value.value(), "0");
+            std::env::remove_var(value.name);
+        }
+    }
 
     #[test]
     fn names_are_unique_and_prefixed() {

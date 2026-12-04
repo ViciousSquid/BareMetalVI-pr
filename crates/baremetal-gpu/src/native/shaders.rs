@@ -26,7 +26,7 @@ use baremetal_shader::emit::{HostShader, Options};
 pub(crate) fn builder_runs() -> bool {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *RUNS.get_or_init(|| {
-        let runs = baremetal_core::env_on("BAREMETAL_BVH_BUILDER");
+        let runs = baremetal_core::switches::BVH_BUILDER.on();
         if !runs {
             tracing::info!("ray-tracing structure builder off (BAREMETAL_BVH_BUILDER=1 runs it)");
         }
@@ -34,17 +34,47 @@ pub(crate) fn builder_runs() -> bool {
     })
 }
 
-#[cfg(test)]
-fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
-    baremetal_core::switch::parse(value) == baremetal_core::switch::Switch::On
+/// With the ray-tracing structure builder on (`BAREMETAL_BVH_BUILDER=1`), its own programs
+/// translate with their atomics and coherent loads between global memory fences
+/// (`Options::builder_fenced`; the fence half of #422's port of bulbulogludemir's VIctory-Metal
+/// fork). Without them the arm64 title faults at world entry (#920). Part of the shader cache key.
+#[cfg(target_os = "macos")]
+fn builder_fenced() -> bool {
+    baremetal_core::switches::BVH_BUILDER.on()
+}
+
+/// `o` for `container`: with [`builder_fenced`], a builder program (found as the pipeline
+/// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
+fn fenced_options(container: &[u8], o: Options) -> Options {
+    #[cfg(target_os = "macos")]
+    return fenced_builder(builder_fenced(), container, o);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = container;
+        o
+    }
+}
+
+/// [`fenced_options`] with the switch `on`.
+#[cfg(target_os = "macos")]
+pub(crate) fn fenced_builder(on: bool, container: &[u8], o: Options) -> Options {
+    Options { builder_fenced: on && crate::pipeline::is_builder_container(container), ..o }
+}
+
+pub(super) fn sample_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
 }
 
 /// The translation settings of the native host.
 pub fn options() -> Options {
     Options {
         wave32_host: true,
+        volume_uav_range: baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE),
         zero_copy_memory: true,
         bvh_no_hit: !builder_runs(),
+        shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
+        particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
         no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
         no_comm_waves: baremetal_core::env_on("BAREMETAL_NO_COMM_WAVES"),
@@ -54,6 +84,14 @@ pub fn options() -> Options {
         paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
         atomic_locks: atomic_locks(),
         barrier_fence: barrier_fence(),
+        lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
+        lds_first_init: baremetal_core::switches::LDS_FIRST_INIT.on(),
+        wide_loop_exits: baremetal_core::switches::SHADER_WIDE_LOOP_EXITS.on(),
+        water_tile_lighting: baremetal_core::switches::SHADER_WATER_TILE_LIGHTING.on(),
+        quad_sample_mask: sample_mask_on(),
+        // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
+        // options, so of the shader cache key.
+        native_f16: baremetal_core::switches::NATIVE_F16.on(),
         ..Options::default()
     }
 }
@@ -110,11 +148,25 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, options())
 }
 
+/// A translation and whether it came from a valid cache entry. A repaired entry is a miss.
+pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, String>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let translated = AtomicBool::new(false);
+    let result = translate_cached_on_miss(container, options(), || {
+        translated.store(true, Ordering::Relaxed);
+    });
+    (result, !translated.load(Ordering::Relaxed))
+}
+
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
-    #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", options()));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "macos")]
+    return crate::shader_cache::native_present(
+        container,
+        &format!("{:?}", fenced_options(container, super::exposure::configure(container, options()))),
+    );
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = container;
         false
@@ -175,12 +227,23 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 /// [`baremetal_shader::emit::translate_with`] through the on-disk cache (`shader_cache::native_shader`):
 /// `o` is part of the key.
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
-    #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
+    translate_cached_on_miss(container, o, || {})
+}
+
+fn translate_cached_on_miss(
+    container: &[u8],
+    o: Options,
+    on_miss: impl Fn() + Send + Sync,
+) -> Result<HostShader, String> {
+    let o = fenced_options(container, super::exposure::configure(container, o));
+    let translate = |c: &[u8]| {
+        on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
-    });
-    #[cfg(not(any(windows, target_os = "macos")))]
-    return baremetal_shader::emit::translate_with(container, o).map_err(|e| e.to_string());
+    };
+    #[cfg(target_os = "macos")]
+    return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
+    #[cfg(not(target_os = "macos"))]
+    return translate(container);
 }
 
 /// A compute shader's container translated for dispatches of thread counts
@@ -204,9 +267,12 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 /// Whether [`translate_extra`]'s translation is in the disk cache already.
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
-    #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "macos")]
+    return crate::shader_cache::native_present(
+        container,
+        &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
+    );
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
         false
@@ -221,9 +287,12 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 /// Whether [`translate_targets`]'s translation is in the disk cache already.
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
-    #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "macos")]
+    return crate::shader_cache::native_present(
+        container,
+        &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
+    );
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = (container, o);
         false
@@ -332,6 +401,8 @@ pub struct ShaderStats {
     mesh_limits: std::collections::HashSet<String>,
     /// Pipeline variants refused for mesh output storage.
     pub mesh_over_limit: u64,
+    /// Refusals whose reason came after `refused` held its 256 reasons: counted, not detailed (#17).
+    pub refused_past_cap: u64,
     /// Mesh pipelines made of a program drawn in several passes to fit Metal's mesh output
     /// limit (`baremetal_shader::emit::MeshSplit`).
     pub mesh_split: u64,
@@ -340,7 +411,7 @@ pub struct ShaderStats {
 impl ShaderStats {
     /// All refusals.
     pub fn refusals(&self) -> u64 {
-        self.refused.iter().map(|r| r.1).sum::<u64>() + self.mesh_over_limit
+        self.refused.iter().map(|r| r.1).sum::<u64>() + self.mesh_over_limit + self.refused_past_cap
     }
 
     fn mesh_limit(&mut self, shader: &str, bytes: u32) {
@@ -353,19 +424,58 @@ impl ShaderStats {
 
     fn refuse(&mut self, what: &str, reason: String) {
         let key = format!("{what}: {reason}");
+        let listed = self.refused.len() < 256;
         match self.refused.iter_mut().find(|r| r.0 == key) {
             Some(r) => r.1 += 1,
-            None => {
+            None if listed => {
                 tracing::warn!(shader = what, %reason, "title shader refused; its work is dropped");
-                if self.refused.len() < 256 {
-                    self.refused.push((key, 1));
+                self.refused.push((key, 1));
+            }
+            None => {
+                if self.refused_past_cap == 0 {
+                    tracing::warn!(shader = what, %reason, "title shader refused; its work is dropped (256 reasons listed: later new reasons are counted, not logged)");
                 }
+                self.refused_past_cap += 1;
             }
         }
     }
 }
 
-/// The pipelines made, by the content of their DXIL (and, for graphics, their state).
+/// What a compute pipeline is kept by: its DXIL and the rest of its translation, which holds
+/// what the host binds it by and the DXIL does not. One program under two root signatures
+/// translates to the same DXIL with other user data
+/// (`compute_pipelines_of_one_dxil_keep_each_binding`). [`Binding::of`] reads the stage, user
+/// data, root views, `memory`, `view_addresses`, `view_marks`, static samplers, table entries and
+/// `heap`; the other fields (`samplers`, `memory_writes`, `heap_writes`, `splits`) are hashed too,
+/// so the key covers the whole translation. Every field is named, so a new one must be placed
+/// here. The pipeline's name is left out: it is for diagnostics.
+fn compute_key(shader: &HostShader) -> [u8; 32] {
+    let HostShader {
+        stage,
+        dxil,
+        user_data,
+        samplers,
+        static_samplers,
+        root_cbvs,
+        root_srvs,
+        root_uavs,
+        memory,
+        memory_writes,
+        view_addresses,
+        heap,
+        heap_writes,
+        view_marks,
+        splits,
+        table_entries,
+    } = shader;
+    let mut h = blake3::Hasher::new();
+    h.update(dxil);
+    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {heap} {heap_writes} {view_marks} {splits:?} {table_entries:?}").as_bytes());
+    *h.finalize().as_bytes()
+}
+
+/// The pipelines made, by the content of their DXIL (and, for compute, their binding; for
+/// graphics, their state).
 pub struct Libraries<B: GraphicsBackend> {
     compute: HashMap<[u8; 32], Pipe<B>>,
     render: HashMap<[u8; 32], Pipe<B>>,
@@ -390,13 +500,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.shaders.refuse(name, why.into());
             return Pipe::Refused(why::UNSUPPORTED);
         }
-        let key = *blake3::hash(&shader.dxil).as_bytes();
+        let key = compute_key(shader);
         if let Some(p) = self.libraries.compute.get(&key) {
             self.shaders.cached += 1;
             return p.clone();
         }
         let put_off = self.shaders.put_off;
         let made = self.make_compute(shader, name);
+        #[cfg(target_os = "macos")]
+        if baremetal_metal::metal::render_compile_wait_pending() {
+            return made;
+        }
         if self.shaders.put_off == put_off {
             self.libraries.compute.insert(key, made.clone());
         }
@@ -413,6 +527,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let binding = Binding { name: name.into(), ..Binding::of(shader) };
         let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
         match made {
+            #[cfg(target_os = "macos")]
+            Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
             Ok(None) => self.put_off(),
             Ok(Some(pso)) => {
                 self.shaders.pipelines += 1;
@@ -443,7 +559,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let left = shaders
             .into_iter()
             .filter(|(name, shader)| {
-                let key = *blake3::hash(&shader.dxil).as_bytes();
+                let key = compute_key(shader);
                 let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
                     return false;
                 };
@@ -650,7 +766,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             stencil: depth.and(g.stencil()),
             raster: g.raster(),
         };
-        match self.host.backend.create_render_pipeline_within(&desc, self.compile_wait) {
+        let wait = self.compile_wait;
+        #[cfg(target_os = "macos")]
+        let wait = {
+            // Console states can leave topology unspecified until the draw. Keep a screen-like
+            // vertex pass on the ordinary budget in either case.
+            const UNDEFINED: u32 = 0;
+            const TRIANGLE: u32 = 3;
+            let screen = !mesh && !rect_strip && g.inputs().is_empty() && attributes.is_empty()
+                && desc.depth_test.is_none() && desc.stencil.is_none()
+                && matches!(g.topology_type, UNDEFINED | TRIANGLE);
+            crate::prewarm::graphics_compile_wait(screen, wait)
+        };
+        match self.host.backend.create_render_pipeline_within(&desc, wait) {
             #[cfg(target_os = "macos")]
             Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
             Ok(None) => self.put_off(),
@@ -710,16 +838,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 #[cfg(test)]
 mod builder_tests {
     use super::*;
+    use baremetal_core::switches::BVH_BUILDER;
     use std::ffi::OsStr;
 
     #[test]
     fn builder_switch_is_off_unless_a_non_zero_number() {
-        assert!(!builder_requested(None));
+        assert!(!BVH_BUILDER.on_for(None));
         for value in ["", "0", "00", "true", "yes"] {
-            assert!(!builder_requested(Some(OsStr::new(value))), "{value:?}");
+            assert!(!BVH_BUILDER.on_for(Some(OsStr::new(value))), "{value:?}");
         }
         for value in ["1", "01", "1 ", " 1", "2"] {
-            assert!(builder_requested(Some(OsStr::new(value))), "{value:?}");
+            assert!(BVH_BUILDER.on_for(Some(OsStr::new(value))), "{value:?}");
         }
     }
 
@@ -738,8 +867,24 @@ mod builder_tests {
     // environment mutation races the prewarm workers or other tests.
     #[test]
     fn builder_switch_and_traversal_options_agree() {
-        let runs = builder_requested(std::env::var_os("BAREMETAL_BVH_BUILDER").as_deref());
+        let runs = BVH_BUILDER.on_for(BVH_BUILDER.var_os().as_deref());
         assert_eq!(builder_runs(), runs);
         assert_eq!(options().bvh_no_hit, !runs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Past 256 reasons the detail stops growing but the total stays exact (#17).
+    #[test]
+    fn refusals_past_the_detail_cap_are_counted() {
+        let mut stats = super::ShaderStats::default();
+        for i in 0..300 {
+            stats.refuse("pixel aa", format!("reason {i}"));
+        }
+        stats.refuse("pixel aa", "reason 0".into());
+        assert_eq!(stats.refused.len(), 256);
+        assert_eq!(stats.refused_past_cap, 44);
+        assert_eq!(stats.refusals(), 301);
     }
 }

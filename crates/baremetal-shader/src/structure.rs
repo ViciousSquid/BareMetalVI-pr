@@ -24,8 +24,7 @@
 //! their side effects are dropped too, and what they compute is only read
 //! through derivatives.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::HashSet;
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
@@ -64,6 +63,8 @@ pub enum Atom {
     Split(Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+    /// A branch taken together by the lanes of one host wave.
+    HostBranch(usize),
 }
 
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
@@ -82,8 +83,9 @@ pub struct Bools {
 
 /// The tables below have small integer keys; SipHash dominated run time. The
 /// emitter's tables (`emit::lower`, `emit::bitcode`) use the same hasher.
-pub type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
-pub type Set<K> = HashSet<K, BuildHasherDefault<Fx>>;
+pub use baremetal_core::fast_hash::FxHasher as Fx;
+pub type Map<K, V> = baremetal_core::fast_hash::FxHashMap<K, V>;
+pub type Set<K> = baremetal_core::fast_hash::FxHashSet<K>;
 
 /// A set of what a walk has met: a list scan while it is small (most lane
 /// masks are a handful of nodes), a hash set once it grows.
@@ -117,34 +119,6 @@ impl<T: Copy + Eq + std::hash::Hash> Seen<T> {
             self.set.extend(self.list.drain(..));
         }
         self.set.insert(x)
-    }
-}
-
-/// FxHash's multiply-rotate step.
-#[derive(Default)]
-pub struct Fx(u64);
-
-impl Hasher for Fx {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(u64::from(n));
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
     }
 }
 
@@ -830,6 +804,8 @@ pub struct Structured {
     /// Lockstep in the paired form (`emit/lockstep.rs`): each host thread runs two console
     /// lanes, so a console wave of 64 is one host wave of 32. Set by the lockstep retry.
     pub paired: bool,
+    /// Per host-wide branch, the original lane predicate and whether the vote is any or all.
+    pub(crate) host_branches: Map<usize, (Bool, bool)>,
 }
 
 impl Structured {
@@ -869,7 +845,7 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, false, false)
+    structure_as(program, true, false, false, false, false)
 }
 
 /// The per-lane form with a pixel's discarded lanes taken out of the live
@@ -877,13 +853,13 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// what a program needs whose discarded lanes would read values no
 /// surviving lane does (see [`Structured::discards`]).
 pub fn killing(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false, false, false, false)
+    structure_as(program, false, false, false, false, false)
 }
 
 /// Every lane follows the console's wave-wide branches; EXEC guards vector work.
 /// A join cannot assume that arriving lanes have their EXEC bit set.
 pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false, true, false, false)
+    structure_as(program, false, true, false, false, false)
 }
 
 /// The form a console wave run in lockstep takes (`emit/lockstep.rs`): every branch tests a
@@ -891,25 +867,41 @@ pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
 /// whole mask first, [`crate::emit`]'s `lockstep_branches`), so every lane reaches every block
 /// and each vector instruction keeps EXEC as its guard.
 pub fn lockstep(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, true, false)
+    structure_as(program, true, false, true, false, false)
 }
 
 /// [`lockstep`] with a swap's last XOR taken for what it gives back ([`Lanes::swap_copy`]). Tried
 /// only where every other form refuses (`emit_kept`), so what translated before is unchanged.
 pub fn lockstep_swaps(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, true, true)
+    structure_as(program, true, false, true, true, false)
+}
+
+/// Retry mesh structure after an unmade mask reaches a join.
+pub(crate) fn structure_spill_copies(program: &Program) -> Result<Structured, ShaderError> {
+    structure_as(program, true, false, false, false, true)
 }
 
 fn structure_as(
-    program: &Program, helpers: bool, console: bool, lockstep: bool, swaps: bool,
+    program: &Program, helpers: bool, console: bool, lockstep: bool, swaps: bool, spill_copies: bool,
 ) -> Result<Structured, ShaderError> {
-    let mut l = Lanes::new(program)?;
+    let mut l = Lanes::new(program, spill_copies)?;
     l.console = console;
     l.lockstep = lockstep;
     l.swaps = swaps;
     if !helpers {
         l.kills.clear();
     }
+    settle(l)
+}
+
+pub(crate) fn structure_wide_host(program: &Program, branches: Map<usize, bool>) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, false)?;
+    l.kills.clear();
+    l.host_branches = branches;
+    settle(l)
+}
+
+fn settle(mut l: Lanes<'_>) -> Result<Structured, ShaderError> {
     loop {
         let (execs, kill_lanes) = l.masks_in_order();
         while let Some(key) = l.console_pending.pop() {
@@ -918,7 +910,7 @@ fn structure_as(
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
         // Once a loop's back edges are known: a swap's copy of such a join is a mask after all.
-        let loops = if swaps { l.new_loop_masks() } else { Vec::new() };
+        let loops = if l.swaps { l.new_loop_masks() } else { Vec::new() };
         if wrong.is_empty() && loops.is_empty() {
             return l.finish(&execs, kill_lanes, &cond);
         }
@@ -1063,6 +1055,8 @@ struct Lanes<'a> {
     first: Vec<Bool>,
     /// Per block ending in a branch: when a lane takes it.
     when: Vec<Option<Bool>>,
+    host_branches: Map<usize, bool>,
+    host_conditions: Map<usize, (Bool, bool)>,
     /// See [`Structured::active`].
     active: Set<Value>,
     /// See [`Structured::restored`].
@@ -1099,7 +1093,7 @@ struct SopMasks {
 const MAX_ROUNDS: usize = 256;
 
 impl<'a> Lanes<'a> {
-    fn new(p: &'a Program) -> Result<Self, ShaderError> {
+    fn new(p: &'a Program, spill_copies: bool) -> Result<Self, ShaderError> {
         let blocks = &p.blocks;
         let order = crate::ir::reverse_postorder(blocks);
         let mut index = vec![usize::MAX; blocks.len()];
@@ -1141,6 +1135,8 @@ impl<'a> Lanes<'a> {
             joins: Vec::new(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
+            host_branches: Map::default(),
+            host_conditions: Map::default(),
             active: Set::default(),
             restored: Map::default(),
             restored_const: Map::default(),
@@ -1165,9 +1161,11 @@ impl<'a> Lanes<'a> {
             if let Fields::Valu(v) = &inst.fields
                 && inst.name() == "v_readlane_b32"
                 && let [Operand::Vector { reg, .. }, lane] = v.src[..]
-                && let Some(lane) = lane_of(lane)
+                && let Some(lane) = lane_of(lane, p.wave64)
                 && let Some(spill) = inst.read(Reg::V(reg))
-                && let Ok(Some(s)) = l.spilled(spill, lane, &mut Vec::new())
+                && let Some(s) = l.spilled(spill, lane, &mut Vec::new()).ok().flatten().or_else(|| {
+                    spill_copies.then(|| l.spilled_copies(spill, lane)).flatten()
+                })
                 && let Some(&(_, r)) = inst.writes.first()
             {
                 match s {
@@ -1214,7 +1212,7 @@ impl<'a> Lanes<'a> {
         if inst.name() != "v_writelane_b32" {
             return Err(());
         }
-        if lane_of(*at).ok_or(())? != lane {
+        if lane_of(*at, self.p.wave64).ok_or(())? != lane {
             return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
         }
         match *value {
@@ -1235,6 +1233,55 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    /// If both arms spilled copies of the same scalar dword, restoring the slot gives that
+    /// dword. Require its definition to run at most once so that different arms cannot have
+    /// captured it on different iterations.
+    fn spilled_copies(&self, spill: Value, lane: u32) -> Option<Spilled> {
+        let &(b, i) = self.phis.get(&spill)?;
+        let block = &self.p.blocks[b];
+        if block.preds.iter().any(|&q| self.index[q] >= self.index[b]) {
+            return None;
+        }
+        let def = |v| self.defs.get(&v).map(|&(b, i)| &self.p.blocks[b].insts[i]);
+        let mut common = None;
+        for &a in &block.phis[i].args {
+            let Spilled::Value(mut v) = self.spilled(a, lane, &mut Vec::new()).ok()?? else {
+                return None;
+            };
+            for _ in 0..8 {
+                let Some(i) = def(v).filter(|i| matches!(i.name(), "s_mov_b32" | "s_mov_b64")) else {
+                    break;
+                };
+                let Some(x) = copied(i, v, def) else { break };
+                v = x;
+            }
+            if common.is_some_and(|leaf| leaf != v) {
+                return None;
+            }
+            common = Some(v);
+        }
+        let v = common?;
+        let source = self.defs.get(&v).or_else(|| self.phis.get(&v));
+        if let Some(&(db, _)) = source {
+            if self.index[db] >= self.index[b] {
+                return None;
+            }
+            let mut seen = vec![false; self.p.blocks.len()];
+            let mut pending = self.p.blocks[db].exit.successors();
+            while let Some(q) = pending.pop() {
+                if q == db {
+                    return None;
+                }
+                if !std::mem::replace(&mut seen[q], true) {
+                    pending.extend(self.p.blocks[q].exit.successors());
+                }
+            }
+        } else if !self.p.inputs.iter().any(|&(_, input)| input == v) {
+            return None;
+        }
+        Some(Spilled::Value(v))
+    }
+
     fn reset(&mut self) {
         self.b = Bools::new();
         self.masks.clear();
@@ -1243,6 +1290,7 @@ impl<'a> Lanes<'a> {
         self.joins.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
+        self.host_conditions.clear();
         self.active.clear();
     }
 
@@ -1361,6 +1409,10 @@ impl<'a> Lanes<'a> {
                     } else if self.kill_exit(not_taken) {
                         w = Bool::TRUE;
                     }
+                }
+                if let Some(&any) = self.host_branches.get(&b) {
+                    self.host_conditions.insert(b, (w, any));
+                    w = self.b.atom(Atom::HostBranch(b), self.index[b]);
                 }
                 self.when[b] = Some(w);
             }
@@ -1554,6 +1606,7 @@ impl<'a> Lanes<'a> {
             reach: cond.to_vec(),
             lockstep: self.lockstep,
             paired: false,
+            host_branches: self.host_conditions,
         })
     }
 
@@ -3523,7 +3576,7 @@ mod tests {
             ],
             false,
         );
-        let l = Lanes::new(&p).unwrap();
+        let l = Lanes::new(&p, false).unwrap();
         let insts = &p.blocks[0].insts;
         let folded: Vec<_> = (0..3).map(|i| l.const32(insts[i].write(Reg::S(i as u8)).unwrap())).collect();
         // 1.0 is 0x3f800000: its low half is 0.
@@ -4313,6 +4366,54 @@ mod tests {
             s.bools.node(g),
             Some((Atom::Uniform(scc), Bool::FALSE, Bool::TRUE))
         );
+    }
+
+    #[test]
+    fn a_spill_join_restores_only_copies_of_one_scalar_definition() {
+        let program = |right_source, looped| {
+            let mut words = vec![
+                0xBF80_0000, // s_nop
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0006, // s_cbranch_scc1 RIGHT
+                0xBE94_046A, // s_mov_b64 s[20:21], vcc
+                0xD761_0001, 0x0001_0014, // v_writelane_b32 v1, s20, 0
+                0xD761_0001, 0x0001_0215, // v_writelane_b32 v1, s21, 1
+                0xBF82_0006, // s_branch JOIN
+                0xBE98_046A, // RIGHT: s_mov_b64 s[24:25], vcc
+                right_source,
+                0xD761_0001, 0x0001_0018, // v_writelane_b32 v1, s24, 0
+                0xD761_0001, 0x0001_0219, // v_writelane_b32 v1, s25, 1
+                0xD760_000A, 0x0001_0101, // JOIN: v_readlane_b32 s10, v1, 0
+                0xD760_000B, 0x0001_0301, // v_readlane_b32 s11, v1, 1
+                0xBE96_240A, // s_and_saveexec_b64 s[22:23], s[10:11]
+            ];
+            if looped {
+                words.extend([
+                    0xBF06_8001, // s_cmp_eq_u32 s1, 0
+                    0xBF84_FFEA, // s_cbranch_scc0 to the compare defining VCC
+                ]);
+            }
+            words.push(S_ENDPGM);
+            build(&words, true)
+        };
+        let restores = |p: &Program, st: &Structured| {
+            let insts = p.blocks.iter().flat_map(|b| &b.insts);
+            let pair = insts.clone().find(|i| i.name() == "v_cmp_eq_u32").unwrap();
+            let mut restored = insts.filter(|i| i.name() == "v_readlane_b32");
+            [VCC, VCC + 1].map(|r| {
+                let out = restored.next().unwrap().writes[0].1;
+                st.restored.get(&out).copied() == pair.write(Reg::S(r))
+            })
+        };
+        let nop = 0xBF80_0000;
+        let same = program(nop, false);
+        assert_eq!(restores(&same, &structure(&same).unwrap()), [false, false]);
+        assert_eq!(restores(&same, &structure_spill_copies(&same).unwrap()), [true, true]);
+        let changed = program(0xBE99_0381, false); // s_mov_b32 s25, 1
+        assert_eq!(restores(&changed, &structure_spill_copies(&changed).unwrap()), [true, false]);
+        let looped = program(nop, true);
+        assert_eq!(restores(&looped, &structure_spill_copies(&looped).unwrap()), [false, false]);
     }
 
     #[test]

@@ -73,9 +73,11 @@ fn lowered_at(body: &[u32], lanes: u32, wave32_host: bool, wave64: bool) -> Resu
         narrow_waves: false,
         wave32_host,
         zero_copy_memory: false,
+        volume_uav_range: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
         view_marks: false,
     })
 }
@@ -599,10 +601,12 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
             mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false,
         bvh_no_hit: false,
+        builder_fenced: false,
             bias_as_gradients: false,
             narrow_waves: false,
             wave32_host: true,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             view_marks: false,
@@ -805,10 +809,12 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
         mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks: false,
         bvh_no_hit: false,
+        builder_fenced: false,
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: true,
         zero_copy_memory: false,
+        volume_uav_range: false,
         rect_list: false,
         copy_params: [0; 32],
         view_marks: false,
@@ -993,10 +999,12 @@ fn mesh(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -1010,7 +1018,6 @@ fn a_mask_merged_under_exec_keeps_the_old_bits_of_the_lanes_that_skip() {
 /// old mask): the lanes that skip then keep no bit of what their edge brings, and the join
 /// stays refused.
 #[test]
-#[ignore = "open on dev: PR 437's newer mask lowering translates this program; whether that is right is not checked yet"]
 fn a_merge_of_another_mask_is_no_merge_of_the_old_one() {
     let body: Vec<u32> = MERGE.iter().map(|&w| if w == 0x8AC0_7E64 { 0x8AC0_7E16 } else { w }).collect();
     assert_ne!(body, MERGE);

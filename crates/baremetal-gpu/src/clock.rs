@@ -3,13 +3,10 @@
 //! `BAREMETAL_CLOCK_SLOW_AFTER=<seconds>` keeps real speed until that many seconds have passed.
 
 use std::sync::LazyLock;
-#[cfg(not(windows))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(not(windows))]
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
-#[cfg(not(windows))]
 struct Clock {
     start: Instant,
     utc_at_start: Duration,
@@ -18,7 +15,6 @@ struct Clock {
     after: u128,
 }
 
-#[cfg(not(windows))]
 static CLOCK: LazyLock<Clock> = LazyLock::new(|| Clock {
     start: Instant::now(),
     utc_at_start: SystemTime::now()
@@ -37,17 +33,14 @@ static CLOCK: LazyLock<Clock> = LazyLock::new(|| Clock {
 });
 
 /// Capture the origin before starting the native title.
-#[cfg(not(windows))]
 pub fn initialize() {
     LazyLock::force(&CLOCK);
 }
 
-#[cfg(not(windows))]
 pub fn counter_frequency() -> u64 {
     NANOS_PER_SECOND
 }
 
-#[cfg(not(windows))]
 pub fn counter() -> u64 {
     let elapsed = CLOCK.start.elapsed().as_nanos();
     if CLOCK.rate == 1.0 {
@@ -59,13 +52,12 @@ pub fn counter() -> u64 {
 
 /// Guest nanoseconds after `elapsed` real ones: real speed for the first `after`, then `rate`.
 /// shortcut: debug scaling rounds to f64 precision, use fixed-point scaling if long runs need nanosecond precision.
-#[cfg(not(windows))]
 fn scaled(elapsed: u128, after: u128, rate: f64) -> u64 {
     let fast = elapsed.min(after);
     (fast as f64 + (elapsed - fast) as f64 * rate) as i64 as u64
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 #[test]
 fn the_slow_clock_starts_after_its_delay() {
     assert_eq!(scaled(5_000, 10_000, 0.1), 5_000);
@@ -74,32 +66,11 @@ fn the_slow_clock_starts_after_its_delay() {
 }
 
 /// Native UTC, projected from the same origin as QPC.
-#[cfg(not(windows))]
 pub fn unix_time() -> Duration {
     CLOCK.utc_at_start + Duration::from_nanos(counter())
 }
 
 // shortcut: Windows HLE passes time APIs through, virtualize those APIs before enabling clock scaling on Windows.
-#[cfg(windows)]
-pub fn counter_frequency() -> u64 {
-    static FREQUENCY: LazyLock<u64> = LazyLock::new(|| {
-        let mut frequency = 0;
-        // SAFETY: writable local. QPF is available on all supported Windows hosts.
-        unsafe {
-            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency)
-        };
-        frequency as u64
-    });
-    *FREQUENCY
-}
-
-#[cfg(windows)]
-pub fn counter() -> u64 {
-    let mut count = 0;
-    // SAFETY: writable local.
-    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
-    count as u64
-}
 
 pub(crate) fn ticks_from_counter(count: u64, frequency: u64) -> u64 {
     let ticks = u128::from(count) * u128::from(frequency) / u128::from(counter_frequency());

@@ -17,7 +17,7 @@ extern "system" fn create_device(
     iid: *const Iid,
     out: *mut *const Object,
 ) -> HRESULT {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     {
         baremetal_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
         baremetal_gpu::resource::use_page_mapper(super::xmem::map_alias);
@@ -28,8 +28,6 @@ extern "system" fn create_device(
         baremetal_gpu::resource::use_graphics_memory(super::xmem::graphics_alloc, super::xmem::graphics_free);
         baremetal_gpu::resource::use_graphics_blocks(super::xmem_blocks::block_alloc, super::xmem_blocks::block_free);
     }
-    #[cfg(windows)]
-    baremetal_gpu::on_failure(host_gpu_failed);
     let hr = device::create(adapter, parameters, iid, out);
     // SAFETY: `out` is the title's out pointer when non-null.
     let made = if out.is_null() { std::ptr::null() } else { unsafe { *out } };
@@ -37,28 +35,10 @@ extern "system" fn create_device(
     hr
 }
 
-/// A host GPU failure ends the run like a crash: reported to the crash log,
-/// then the process ends as the console ends a title.
-#[cfg(windows)]
-fn host_gpu_failed(what: &str) -> ! {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    baremetal_loader::log_crash(&format!("baremetal: host GPU failure: {what}"));
-    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
-    // SAFETY: ends our own process.
-    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
-    unreachable!("the process has ended")
-}
-
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines beside it
 /// (`pipelines`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
-    #[cfg(windows)]
-    {
-        baremetal_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
-        baremetal_gpu::shader_cache::use_shader_cache(dir);
-    }
-    #[cfg(not(windows))]
     let _ = dir;
 }
 

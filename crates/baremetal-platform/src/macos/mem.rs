@@ -173,8 +173,7 @@ impl Protect {
         Protect((VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE) as u32);
 }
 
-/// The host's VM page size: 4 KiB in an x86-64 process under Rosetta, 16 KiB
-/// in a native arm64 one.
+/// The host's VM page size: 16 KiB on Apple Silicon.
 pub fn page_size() -> usize {
     // SAFETY: plain libc query.
     unsafe extern "C" {
@@ -238,16 +237,11 @@ pub unsafe fn alloc(at: Option<usize>, len: usize, prot: Protect) -> io::Result<
 /// # Safety
 /// The range must be mapped.
 pub unsafe fn flush_icache(addr: *mut u8, len: usize) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe extern "C" {
-            fn sys_icache_invalidate(start: *mut u8, len: usize);
-        }
-        // SAFETY: forwarded from the caller.
-        unsafe { sys_icache_invalidate(addr, len) };
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut u8, len: usize);
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    let _ = (addr, len);
+    // SAFETY: forwarded from the caller.
+    unsafe { sys_icache_invalidate(addr, len) };
 }
 
 /// Makes `[addr, addr + len)` of a reservation usable, zero filled.
@@ -378,17 +372,29 @@ fn free_gap(lowest: usize, highest: usize, len: usize, align: usize) -> Option<u
 
 /// The process's memory footprint in bytes (what the system charges it for).
 pub fn footprint() -> usize {
+    // `task_vm_info`: `phys_footprint` is the u64 at byte 144.
+    vm_info_word(18)
+}
+
+/// The largest [`footprint`] the process has had since it started, in bytes: the kernel's own
+/// lifetime maximum, not a sample.
+pub fn footprint_peak() -> usize {
+    // `task_vm_info`: `ledger_phys_footprint_peak` is the u64 at byte 168 (revision 3 on).
+    vm_info_word(21)
+}
+
+/// The u64 at word `i` of this task's `task_vm_info`, 0 if the kernel's has no such word.
+fn vm_info_word(i: usize) -> usize {
     const TASK_VM_INFO: i32 = 22;
     unsafe extern "C" {
         fn task_info(task: MachPort, flavor: i32, info: *mut u64, count: *mut u32) -> KernReturn;
     }
-    // `task_vm_info`: `phys_footprint` is the u64 at byte 144.
     let mut info = [0u64; 64];
     let mut count = 128u32;
     // SAFETY: a buffer of `count` 32-bit words.
     let kr = unsafe { task_info(task(), TASK_VM_INFO, info.as_mut_ptr(), &mut count) };
-    if kr == KERN_SUCCESS && count >= 38 {
-        info[18] as usize
+    if kr == KERN_SUCCESS && count as usize >= 2 * (i + 1) {
+        info[i] as usize
     } else {
         0
     }
@@ -492,8 +498,7 @@ unsafe impl Send for PagePool {}
 // SAFETY: as above; the API takes `&self` only.
 unsafe impl Sync for PagePool {}
 
-/// The kernel's page size (16 KiB, also in an x86-64 process under Rosetta,
-/// where [`page_size`] says 4 KiB): pools and their bases are a multiple of it.
+/// The kernel's page size (16 KiB): pools and their bases are a multiple of it.
 const KERNEL_PAGE: usize = 0x4000;
 
 impl PagePool {

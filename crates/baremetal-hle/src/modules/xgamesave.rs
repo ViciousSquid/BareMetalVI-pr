@@ -1158,42 +1158,6 @@ mod tests {
         }
     }
 
-    /// A kept blob that cannot be hard-linked (NTFS allows 1024 links to a
-    /// file) is copied into the new version with its exact bytes.
-    #[cfg(windows)]
-    #[test]
-    fn a_kept_blob_past_the_link_limit_is_copied() {
-        let dir = tempfile::tempdir().unwrap();
-        let links = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(
-            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
-            S_OK
-        );
-        const NTFS: &str = "the temp folder must be on NTFS, which allows 1024 links to a file";
-        let old_b = container_dir(root, "Slot").join("v1").join("1");
-        for i in 0..1023 {
-            std::fs::hard_link(&old_b, links.path().join(i.to_string())).expect(NTFS);
-        }
-        let full = match std::fs::hard_link(&old_b, links.path().join("full")) {
-            Err(e) => e,
-            // A file system with no such limit (APFS under Wine on a Mac)
-            // never takes the copy path.
-            Ok(()) => return eprintln!("skipped: this file system allows more than 1024 links"),
-        };
-        assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
-
-        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
-
-        let new = (
-            "two".into(),
-            vec![("a".into(), "new a".into()), ("b".into(), "old b".into())],
-        );
-        assert_eq!(state(root), Some(new));
-        assert!(!old_b.exists());
-        assert_eq!(std::fs::read(links.path().join("0")).unwrap(), b"old b");
-    }
-
     #[test]
     fn names_are_exact() {
         for name in ["Save_1", "slot/2", "a.b c%", "\u{e9}t\u{e9}"] {

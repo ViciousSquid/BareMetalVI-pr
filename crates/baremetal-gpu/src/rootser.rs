@@ -609,7 +609,6 @@ mod tests {
     }
 
     /// Without a host `d3d12.dll` the export reads the blob itself.
-    #[cfg(not(windows))]
     #[test]
     fn the_export_reads_blobs_without_a_host() {
         let blob = Sample::blob(1);
@@ -627,53 +626,4 @@ mod tests {
         assert_eq!(object::release(reader), 0);
     }
 
-    /// Microsoft's serializer writes the sample (1.0 by
-    /// `D3D12SerializeRootSignature`, 1.1 by the versioned form), and its
-    /// deserializer and ours read the same 1.0 description back (this
-    /// settles the guess that 1.1 flags are dropped). Its blobs are DXBC
-    /// containers, whose `RTS0` part we read.
-    #[cfg(windows)]
-    #[test]
-    fn we_read_the_hosts_blobs_as_it_does() {
-        use crate::root::VersionedDesc;
-        for version in [1, 2] {
-            let sample = Sample::new(version);
-            let (mut blob, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let hr = if version == 1 {
-                crate::root::serialize(&sample.desc(), 1, &mut blob, &mut error)
-            } else {
-                let desc = VersionedDesc {
-                    version,
-                    desc: sample.desc(),
-                };
-                crate::root::serialize_versioned(&desc, &mut blob, &mut error)
-            };
-            assert_eq!(hr, S_OK, "version {version}");
-            let blob = blob.cast_const().cast::<Object>();
-            let data = slot::<extern "system" fn(This) -> *const u8>(blob, 0x18)(blob);
-            let size = slot::<extern "system" fn(This) -> usize>(blob, 0x20)(blob);
-            // SAFETY: the host's blob holds `size` bytes while it lives.
-            let bytes = unsafe { std::slice::from_raw_parts(data, size) }.to_vec();
-            slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
-            assert!(bytes.starts_with(b"DXBC"), "version {version}");
-
-            let mut host = std::ptr::null_mut();
-            let hr = crate::root::create_deserializer(
-                bytes.as_ptr(),
-                bytes.len(),
-                &DESERIALIZER_IID,
-                &mut host,
-            );
-            assert_eq!(hr, S_OK, "version {version}");
-            let host = host.cast_const().cast::<Object>();
-            let ours = read(&bytes);
-            // SAFETY: both objects' 1.0 descriptions.
-            let (theirs, mine) =
-                unsafe { (flat(1, description_of(host)), flat(1, description_of(ours))) };
-            assert_eq!(theirs, mine, "version {version}");
-            assert_eq!(mine, expected());
-            slot::<extern "system" fn(This) -> u32>(host, 0x10)(host);
-            assert_eq!(object::release(ours), 0);
-        }
-    }
 }

@@ -13,8 +13,6 @@ use super::fault_stack::location;
 use super::unwind::{self, Bounds, RuntimeFunction, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER};
 use crate::native::call_win64;
 use crate::native::teb::{self, OFF_STACK_BASE, OFF_STACK_LIMIT};
-#[cfg(target_arch = "x86_64")]
-use crate::native::{bridge::SET_GS_BASE, teb::OFF_HOST_TSD};
 
 /// A handler: a title's function (Windows ABI, run with the TEB) or ours.
 #[derive(Clone, Copy)]
@@ -56,7 +54,6 @@ struct RecentFault {
 }
 
 static RECENT: Mutex<VecDeque<RecentFault>> = Mutex::new(VecDeque::new());
-
 
 /// Up to 16 bytes at `pc`, hex, and nothing outside an image: the instruction that faulted stays
 /// readable after the fact, without the binary.
@@ -121,8 +118,6 @@ fn recent_faults() -> Vec<RecentFault> {
 /// `AddVectoredExceptionHandler`: `first` puts it ahead of the others.
 /// Returns the handle to remove it with.
 pub fn add_vectored_handler(first: bool, handler: Handler) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    super::install();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) << 4;
     let mut list = VECTORED.lock().unwrap_or_else(|e| e.into_inner());
     let entry = Vectored { id, handler };
@@ -153,217 +148,10 @@ pub fn set_unhandled_filter(handler: Option<Handler>) -> Option<Handler> {
 /// frame address tells when the dispatch has been unwound past.
 struct Active {
     ctx: *mut Context,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    frame_addr: usize,
 }
 
 thread_local! {
     static ACTIVE: RefCell<Vec<Active>> = const { RefCell::new(Vec::new()) };
-}
-
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    // Where a faulting thread is sent: rdi = CONTEXT, rsi = EXCEPTION_RECORD,
-    // GS is the TEB, rsp is 16-byte aligned.
-    ".p2align 4",
-    ".globl _baremetal_exception_entry",
-    "_baremetal_exception_entry:",
-    "mov rbx, rdi",
-    "mov r12, rsi",
-    "mov r13, gs:[0x30]",
-    "mov rdi, [r13 + {host_tsd}]",
-    "mov eax, {set_gs}",
-    "syscall",
-    "mov rdi, rbx",
-    "mov rsi, r12",
-    "mov rdx, r13",
-    "call {dispatch}",
-    "ud2",
-    // baremetal_restore_context(ctx: rdi, teb: rsi) -> !: GS to the TEB, then
-    // every register of the CONTEXT, and on to its rip.
-    ".p2align 4",
-    ".globl _baremetal_restore_context",
-    "_baremetal_restore_context:",
-    "mov rbx, rdi",
-    "mov rdi, rsi",
-    "mov eax, {set_gs}",
-    "syscall",
-    "ldmxcsr dword ptr [rbx + 0x34]",
-    "movaps xmm0, [rbx + 0x1A0]",
-    "movaps xmm1, [rbx + 0x1B0]",
-    "movaps xmm2, [rbx + 0x1C0]",
-    "movaps xmm3, [rbx + 0x1D0]",
-    "movaps xmm4, [rbx + 0x1E0]",
-    "movaps xmm5, [rbx + 0x1F0]",
-    "movaps xmm6, [rbx + 0x200]",
-    "movaps xmm7, [rbx + 0x210]",
-    "movaps xmm8, [rbx + 0x220]",
-    "movaps xmm9, [rbx + 0x230]",
-    "movaps xmm10, [rbx + 0x240]",
-    "movaps xmm11, [rbx + 0x250]",
-    "movaps xmm12, [rbx + 0x260]",
-    "movaps xmm13, [rbx + 0x270]",
-    "movaps xmm14, [rbx + 0x280]",
-    "movaps xmm15, [rbx + 0x290]",
-    // The target's rip and flags go on its stack, below its rsp.
-    "mov rax, [rbx + 0x98]",
-    "mov r10, [rbx + 0xF8]",
-    "mov r11d, [rbx + 0x44]",
-    "mov [rax - 8], r10",
-    "mov [rax - 16], r11",
-    "lea rsp, [rax - 16]",
-    "mov rax, [rbx + 0x78]",
-    "mov rcx, [rbx + 0x80]",
-    "mov rdx, [rbx + 0x88]",
-    "mov rbp, [rbx + 0xA0]",
-    "mov rsi, [rbx + 0xA8]",
-    "mov rdi, [rbx + 0xB0]",
-    "mov r8, [rbx + 0xB8]",
-    "mov r9, [rbx + 0xC0]",
-    "mov r12, [rbx + 0xD8]",
-    "mov r13, [rbx + 0xE0]",
-    "mov r14, [rbx + 0xE8]",
-    "mov r15, [rbx + 0xF0]",
-    "mov r10, [rbx + 0xC8]",
-    "mov r11, [rbx + 0xD0]",
-    "mov rbx, [rbx + 0x90]",
-    "popfq",
-    "ret",
-    // RtlCaptureContext(rcx: CONTEXT*), Windows ABI, called by title code.
-    ".p2align 4",
-    ".globl _baremetal_RtlCaptureContext",
-    "_baremetal_RtlCaptureContext:",
-    "mov [rcx + 0x78], rax",
-    "mov [rcx + 0x80], rcx",
-    "mov [rcx + 0x88], rdx",
-    "mov [rcx + 0x90], rbx",
-    "lea rax, [rsp + 8]",
-    "mov [rcx + 0x98], rax",
-    "mov [rcx + 0xA0], rbp",
-    "mov [rcx + 0xA8], rsi",
-    "mov [rcx + 0xB0], rdi",
-    "mov [rcx + 0xB8], r8",
-    "mov [rcx + 0xC0], r9",
-    "mov [rcx + 0xC8], r10",
-    "mov [rcx + 0xD0], r11",
-    "mov [rcx + 0xD8], r12",
-    "mov [rcx + 0xE0], r13",
-    "mov [rcx + 0xE8], r14",
-    "mov [rcx + 0xF0], r15",
-    "mov rax, [rsp]",
-    "mov [rcx + 0xF8], rax",
-    "pushfq",
-    "pop rax",
-    "mov [rcx + 0x44], eax",
-    "stmxcsr dword ptr [rcx + 0x34]",
-    "stmxcsr dword ptr [rcx + 0x118]",
-    "movaps [rcx + 0x1A0], xmm0",
-    "movaps [rcx + 0x1B0], xmm1",
-    "movaps [rcx + 0x1C0], xmm2",
-    "movaps [rcx + 0x1D0], xmm3",
-    "movaps [rcx + 0x1E0], xmm4",
-    "movaps [rcx + 0x1F0], xmm5",
-    "movaps [rcx + 0x200], xmm6",
-    "movaps [rcx + 0x210], xmm7",
-    "movaps [rcx + 0x220], xmm8",
-    "movaps [rcx + 0x230], xmm9",
-    "movaps [rcx + 0x240], xmm10",
-    "movaps [rcx + 0x250], xmm11",
-    "movaps [rcx + 0x260], xmm12",
-    "movaps [rcx + 0x270], xmm13",
-    "movaps [rcx + 0x280], xmm14",
-    "movaps [rcx + 0x290], xmm15",
-    "mov dword ptr [rcx + 0x30], {flags}",
-    "mov word ptr [rcx + 0x38], 0x33",
-    "mov word ptr [rcx + 0x3A], 0x2B",
-    "mov word ptr [rcx + 0x3C], 0x2B",
-    "mov word ptr [rcx + 0x3E], 0x53",
-    "mov word ptr [rcx + 0x40], 0x2B",
-    "mov word ptr [rcx + 0x42], 0x2B",
-    "ret",
-    // RaiseException(rcx: code, edx: flags, r8d: count, r9: arguments),
-    // Windows ABI, called by title code: captures the caller's context and
-    // dispatches it.
-    ".p2align 4",
-    ".globl _baremetal_RaiseException",
-    "_baremetal_RaiseException:",
-    "sub rsp, 0x4F8",
-    "mov [rsp], rcx",
-    "mov [rsp + 8], rdx",
-    "mov [rsp + 0x10], r8",
-    "mov [rsp + 0x18], r9",
-    "lea rcx, [rsp + 0x20]",
-    "call _baremetal_RtlCaptureContext",
-    "lea rax, [rsp + 0x500]",
-    "mov [rsp + 0xB8], rax",
-    "mov rax, [rsp + 0x4F8]",
-    "mov [rsp + 0x118], rax",
-    "mov r13, gs:[0x30]",
-    "mov rdi, [r13 + {host_tsd}]",
-    "mov eax, {set_gs}",
-    "syscall",
-    "lea rdi, [rsp + 0x20]",
-    "mov rsi, [rsp]",
-    "mov rdx, [rsp + 8]",
-    "mov rcx, [rsp + 0x10]",
-    "mov r8, [rsp + 0x18]",
-    "mov r9, r13",
-    "call {raise}",
-    "ud2",
-    // DebugBreak(), Windows ABI: RaiseException(EXCEPTION_BREAKPOINT, 0, 0, NULL), a tail call
-    // so the context captured is the caller's, at the return address.
-    ".p2align 4",
-    ".globl _baremetal_DebugBreak",
-    "_baremetal_DebugBreak:",
-    "mov ecx, 0x80000003",
-    "xor edx, edx",
-    "xor r8d, r8d",
-    "xor r9d, r9d",
-    "jmp _baremetal_RaiseException",
-    host_tsd = const OFF_HOST_TSD,
-    set_gs = const SET_GS_BASE,
-    flags = const CONTEXT_FULL,
-    dispatch = sym dispatch_exception,
-    raise = sym raise_exception,
-);
-
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
-    fn baremetal_exception_entry();
-    fn baremetal_restore_context(ctx: *const Context, teb: *mut u8) -> !;
-    fn baremetal_RtlCaptureContext();
-    fn baremetal_RaiseException();
-    fn baremetal_DebugBreak();
-}
-
-/// Where a faulting thread is redirected.
-#[cfg(target_arch = "x86_64")]
-pub(super) fn entry_address() -> usize {
-    baremetal_exception_entry as *const () as usize
-}
-
-/// `RtlCaptureContext` and `RaiseException` for the title: the functions
-/// that read the caller's registers, in the Windows ABI, bound with no
-/// bridge.
-#[cfg(target_arch = "x86_64")]
-pub fn capture_context_address() -> usize {
-    baremetal_RtlCaptureContext as *const () as usize
-}
-
-#[cfg(target_arch = "x86_64")]
-pub fn raise_exception_address() -> usize {
-    baremetal_RaiseException as *const () as usize
-}
-
-/// `DebugBreak` for the title: `EXCEPTION_BREAKPOINT` through `RaiseException`, so a vectored
-/// handler or `__except` takes it and, with none, it is unhandled, as on Windows.
-///
-/// Guess (`docs/native-host.md`): Windows runs an `int3` inside `DbgBreakPoint`, so its record
-/// names that address and has one parameter (0); here the address is the caller's return
-/// address, there are none, and a handler that continues resumes after the call.
-#[cfg(target_arch = "x86_64")]
-pub fn debug_break_address() -> usize {
-    baremetal_DebugBreak as *const () as usize
 }
 
 fn stack_bounds() -> Bounds {
@@ -432,25 +220,16 @@ unsafe fn resume(ctx: *const Context) -> ! {
 /// # Safety
 /// As [`resume`].
 unsafe fn resume_with(ctx: *const Context, _ret: u64) -> ! {
-    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: a valid context, per the caller.
-        let rsp = unsafe { (*ctx).gpr[RSP] } as usize;
-        ACTIVE.with(|a| a.borrow_mut().retain(|x| x.frame_addr > rsp));
-        // SAFETY: as above.
-        unsafe { baremetal_restore_context(ctx, teb::current()) }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // The dispatches in progress are on host frames the resume drops; their `frame_addr`s are not
-        // comparable with a guest rsp, so all go (a dispatch begun inside a handler is forgotten).
-        ACTIVE.with(|a| a.borrow_mut().clear());
-        // A `RaiseException` the handler continued: back out of the dispatch to the call.
+        // A software continuation returns through its own import. Let that import remove the
+        // dispatch frames it started, keeping an outer handler active when the calls are nested.
         // SAFETY: valid, per the caller.
         let at = unsafe { (*ctx).rip };
         if _ret == 0 && at != 0 && CONTINUE_AT.get() == at {
             std::panic::resume_unwind(Box::new(Continued));
         }
+        // A guest jump drops the host dispatch frames. Their addresses cannot be compared to guest RSP.
+        ACTIVE.with(|a| a.borrow_mut().clear());
         // SAFETY: forwarded from the caller.
         unsafe { crate::native::guest::resume(ctx, _ret) }
     }
@@ -459,7 +238,6 @@ unsafe fn resume_with(ctx: *const Context, _ret: u64) -> ! {
 /// An unwind that reached the bottom of a callback (a zero return address: the guest function was called by a host
 /// function, which a guest function called) continues in the guest frame that made the host call, as if the host
 /// function were an ordinary frame. Returns false at the bottom of the thread.
-#[cfg(target_arch = "aarch64")]
 fn cross_callback(c: &mut Context) -> bool {
     let Some(frame) = crate::native::guest::callback_frame(c.gpr[RSP].wrapping_sub(8)) else {
         return false;
@@ -471,11 +249,6 @@ fn cross_callback(c: &mut Context) -> bool {
         *c.xmm_mut(i) = *x;
     }
     true
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn cross_callback(_: &mut Context) -> bool {
-    false
 }
 
 /// Dispatches an exception raised at `ctx` (the context of the raise, or of the fault): vectored handlers,
@@ -490,10 +263,8 @@ pub unsafe fn raise_record(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
 }
 
 /// What a continued `RaiseException` unwinds the dispatch's host frames with.
-#[cfg(target_arch = "aarch64")]
 struct Continued;
 
-#[cfg(target_arch = "aarch64")]
 thread_local! {
     /// The `rip` a `RaiseException` made by guest code returns to (0 outside one).
     static CONTINUE_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -501,79 +272,40 @@ thread_local! {
 
 /// [`raise_record`] for `RaiseException` called from guest code: returns true when a handler (a vectored one, say,
 /// as for the debugger-name exception `0x406D1388`) continued execution at the instruction after the call, so the
-/// caller can return from the import; every other end is as for [`raise_record`]. A handler's changes to the
-/// registers are not carried back.
+/// caller can return from the import with the handler's changes to the context. Every other end is as for
+/// [`raise_record`].
 ///
 /// # Safety
 /// As [`raise_record`]; `ctx.rip` is the return address of the guest call that is being served.
-#[cfg(target_arch = "aarch64")]
 pub unsafe fn raise_record_continuable(ctx: *mut Context, rec: *mut ExceptionRecord) -> bool {
     // SAFETY: valid, per the caller.
     let rip = unsafe { (*ctx).rip };
     let saved = CONTINUE_AT.replace(rip);
+    let depth = ACTIVE.with(|a| a.borrow().len());
     // SAFETY: forwarded.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { raise_record(ctx, rec) }));
     CONTINUE_AT.set(saved);
+    ACTIVE.with(|a| a.borrow_mut().truncate(depth));
     match result {
         Err(payload) if payload.is::<Continued>() => true,
         Err(payload) => std::panic::resume_unwind(payload),
     }
 }
 
-/// Runs on the host's GS base, entered from `baremetal_exception_entry`.
+/// Starts the dispatch of an exception raised by guest code (`raise_record`) or by the host for it.
 extern "C-unwind" fn dispatch_exception(ctx: *mut Context, rec: *mut ExceptionRecord, _teb: usize) -> ! {
-    let marker = 0u8;
-    let frame_addr = std::ptr::from_ref(&marker) as usize;
-    ACTIVE.with(|a| a.borrow_mut().push(Active { ctx, frame_addr }));
+    ACTIVE.with(|a| {
+        a.borrow_mut().push(Active {
+            ctx,
+        });
+    });
     // SAFETY: a context and record the entry stub was given.
     unsafe { dispatch(ctx, rec) }
-}
-
-/// `RaiseException`'s dispatch, with the caller's captured `ctx`.
-#[cfg(target_arch = "x86_64")]
-extern "C" fn raise_exception(
-    ctx: *mut Context,
-    code: u64,
-    flags: u64,
-    count: u64,
-    args: *const usize,
-    _teb: usize,
-) -> ! {
-    // SAFETY: the context was just captured on this thread's stack.
-    let rip = unsafe { (*ctx).rip } as usize;
-    let mut record = ExceptionRecord::new(code as u32, flags as u32, rip);
-    let count = (count as usize).min(15);
-    record.number_parameters = count as u32;
-    if !args.is_null() {
-        // SAFETY: the title gives `count` arguments.
-        unsafe { std::ptr::copy_nonoverlapping(args, record.information.as_mut_ptr(), count) };
-    }
-    dispatch_exception(ctx, &mut record, 0)
 }
 
 /// # Safety
 /// `ctx` and `rec` stay valid until the thread is resumed.
 unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
-    // The object lookup's exit (#9): its int3 is hit often, so it comes first and logs nothing.
-    // SAFETY: both are valid for this dispatch.
-    #[cfg(target_arch = "x86_64")]
-    if unsafe { super::super::lookup_exit::on_breakpoint(&mut *ctx, &*rec) } {
-        // SAFETY: the handler set rip to the loop head or the function's epilogue.
-        unsafe { resume(ctx) };
-    }
-    // Recover the opt-in, byte-checked pool trap before title handlers (including breakpad).
-    // SAFETY: both are valid for this dispatch, and the faulting image is mapped.
-    #[cfg(target_arch = "x86_64")]
-    if unsafe { super::step_over::step_over(&mut *ctx, &*rec) } {
-        // SAFETY: only RIP advanced past the verified int3.
-        unsafe { resume(ctx) };
-    }
-    // SAFETY: both are ours for this dispatch.
-    #[cfg(target_arch = "x86_64")]
-    if unsafe { super::super::dump::write_trap(&*ctx, &*rec) } {
-        // SAFETY: forwarded from the caller.
-        unsafe { resume(ctx) };
-    }
     // First-chance log: the title's own handlers may hide where a fault started.
     // SAFETY: both are ours for this dispatch.
     unsafe {
@@ -599,10 +331,6 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
             if super::fault_stack::on() {
                 tracing::warn!("fault stack {}", super::fault_stack::line(c, r, stack_bounds()));
             }
-            // BAREMETAL_DUMP_THREADS=0: at a breakpoint (the title's asserts). An access violation
-            // waits for `unhandled`: the title's handlers take some and go on.
-            #[cfg(target_arch = "x86_64")]
-            super::super::dump::report_at_fault(r.code, false);
             // Debugging aid: BAREMETAL_PEEK=rva,rva,... prints those qwords of
             // the faulting image.
             if let (Ok(list), Some(base)) = (
@@ -820,9 +548,6 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     // SAFETY: as above.
     let line = unsafe { fault_line(&*ctx, &*rec) };
     let tid = std::thread::current().id();
-    // Before the filter, which may end the process.
-    #[cfg(target_arch = "x86_64")]
-    super::super::dump::report_at_fault(code, true);
     let answer = filter.map(|handler| {
         let mut ptrs = ExceptionPointers {
             record: rec,
@@ -954,9 +679,6 @@ const RAX: usize = super::context::RAX;
 /// (through the bridge), except the two that read the caller's registers.
 pub mod api {
     use super::*;
-
-    #[cfg(target_arch = "x86_64")]
-    pub use super::{capture_context_address, debug_break_address, raise_exception_address};
 
     pub extern "C" fn lookup_function_entry(
         pc: usize,
@@ -1147,6 +869,55 @@ pub mod api {
             };
         }
         EXCEPTION_CONTINUE_SEARCH_DISPOSITION
+    }
+}
+
+#[cfg(test)]
+mod continued_exception_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const OUTER: usize = 0x1000;
+    const INNER: usize = 0x2000;
+
+    thread_local! {
+        static OUTER_FRAME_SURVIVED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    extern "C" fn continue_nested(ptrs: *mut ExceptionPointers) -> i32 {
+        // SAFETY: called by the dispatcher with live pointers.
+        let ptrs = unsafe { &*ptrs };
+        let address = unsafe { (*ptrs.record).address };
+        if address == OUTER {
+            let mut inner = Context::zeroed();
+            inner.rip = INNER as u64;
+            let mut rec = ExceptionRecord::new(0x406d_1388, 0, INNER);
+            // SAFETY: the synthetic context and record are kept live through dispatch.
+            unsafe { raise_record_continuable(&raw mut inner, &raw mut rec) };
+            let outer_is_active = ACTIVE.with(|active| {
+                active.borrow().last().is_some_and(|frame| frame.ctx == ptrs.context)
+            });
+            OUTER_FRAME_SURVIVED.set(outer_is_active);
+        }
+        if matches!(address, OUTER | INNER) {
+            EXCEPTION_CONTINUE_EXECUTION
+        } else {
+            EXCEPTION_CONTINUE_SEARCH
+        }
+    }
+
+    #[test]
+    fn continuing_a_nested_exception_keeps_the_outer_dispatch() {
+        let handler = add_vectored_handler(true, Handler::Host(continue_nested));
+        let mut outer = Context::zeroed();
+        outer.rip = OUTER as u64;
+        let mut record = ExceptionRecord::new(0x406d_1388, 0, OUTER);
+        // SAFETY: as in the nested handler.
+        let continued = unsafe { raise_record_continuable(&raw mut outer, &raw mut record) };
+        assert!(remove_vectored_handler(handler));
+        assert!(continued);
+        assert!(OUTER_FRAME_SURVIVED.get());
+        assert!(ACTIVE.with(|active| active.borrow().is_empty()));
     }
 }
 

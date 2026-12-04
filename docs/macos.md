@@ -2,11 +2,26 @@
 
 This file tracks the work to run baremetal on Apple Silicon Macs. No game files are used or needed for any step that is marked as done.
 
-The Wine route below (Route A) is retired: the game now runs natively (`tools/macos/native-setup.sh`, `tools/macos/run-native.sh`, `docs/native-host.md`). Its setup and run scripts (`setup.sh`, `tools/macos/baremetal.sh`, `build-crossover-wine.sh`, `build-deps.sh`, `native-build-tools.sh`) and the test fleet (`tools/fleet`) were removed; this file keeps what was learned. `tools/macos/test-wine.sh` still runs the Windows tests under a Wine you supply.
+Route A records findings from the retired Wine route. For native macOS setup and launch instructions, see the [README](../README.md#get-it-running). The Windows test runner is [test-wine.sh](../tools/macos/test-wine.sh).
+
+## Launcher settings
+
+Open **Settings…** from the app menu (⌘,) during a windowed run. Before launch,
+open the same panel with `tools/macos/run-native.sh --settings`.
+
+In **Icon**, **App name** changes the name shown in Finder, the Dock, and the
+game window. **Apply Name and Restart** starts a fresh game session with the
+same launch arguments and save profile. Standalone Settings saves the name for
+the next launch. **Restore Default Name** restores `baremetal`. The app keeps
+its bundle identifier. Use **Apply Icon** to save an imported icon.
+
+Click the HUD corner button to switch between compact and expanded views.
+The choice is restored on the next launch. **Minimal HUD** preserves the
+standard size for when you switch back.
 
 ## Done on 24 November 2026
 
-The whole workspace builds natively on macOS (aarch64, Homebrew Rust 1.100). The Windows-only parts are gated with `cfg(windows)`, and a few small stubs stand in for them. The text entry dialog is cancelled on other hosts, a relaunch request stops the process, and the `translate` command reports that it needs Windows. On a Mac M4 the test suite gives 162 passed, 0 failed and 10 ignored. The ignored tests read their own test binary as a PE file or use Windows paths, so they only run on Windows.
+The whole workspace builds natively on macOS (aarch64, the pinned toolchain in `rust-toolchain.toml`). The Windows-only parts are gated with `cfg(windows)`, and a few small stubs stand in for them. The text entry dialog is cancelled on other hosts, a relaunch request stops the process, and the `translate` command reports that it needs Windows. On a Mac M4 the test suite gives 162 passed, 0 failed and 10 ignored. The ignored tests read their own test binary as a PE file or use Windows paths, so they only run on Windows.
 
 A native build proves that the platform code (formats, shader recompiler, PE analysis and most of the HLE layer) is portable. It does not run a title, because the loader maps a Windows PE image into the process and calls Windows APIs.
 
@@ -81,7 +96,7 @@ The steps are as follows.
 
 ## Route B: a native macOS host
 
-Later work replaces the Windows host underneath the title. That needs a Rosetta x86-64 process that maps the PE image, a macOS version of the host pass-through in `baremetal-hle`, a Metal backend for `baremetal-gpu`, and DXIL to Metal conversion with Apple's Metal shader converter. This only makes sense after Route A shows where things break. `docs/native-host.md` has the design, the first working slice (a PE mapped and run under Rosetta with no Wine) and the interfaces for the Metal backend and the recompiler.
+Later work replaces the Windows host underneath the title. That needs a Rosetta x86-64 process that maps the PE image, a macOS version of the host pass-through in `baremetal-hle`, a Metal backend for `baremetal-gpu`, and DXIL to Metal conversion with Apple's Metal shader converter. This only makes sense after Route A shows where things break. `docs/native-host.md` has the design, the first working slice (a PE mapped and run under Rosetta with no Wine) and the interfaces for the Metal backend and the recompiler. That Rosetta host was later removed: the macOS host now runs the lifted title as arm64 code (#196).
 
 ## Running baremetal on a Mac
 
@@ -138,7 +153,4 @@ On macOS 27.3 (M3 Max) the game stops at start-up with `rosetta error: unexpecte
 
 The reproducer from issue #1, extended with `vpmaskmovd`, shows the cause without game files. Under CrossOver Wine 26.3.0 with `ROSETTA_ADVERTISE_AVX=1`, SSE and AVX `vmovups` stores survive in every layout, and so does a masked store wholly inside a protected page. A masked store that starts in writable memory and ends in a protected page hangs Rosetta with the same error, both in a block guarded the way `baremetal-gpu/src/watch.rs` guards it and in `MEM_WRITE_WATCH` memory, which Wine emulates with page protection. Rosetta seems to have written the first lanes before the fault and cannot finish the instruction afterwards.
 
-baremetal used both kinds of protection to see which title GPU memory changed. Under Rosetta, which `baremetal_gpu::fault_tracking` detects as Wine on Darwin, it now uses neither. The runtime's pools are allocated without a write watch, and host copies of title memory take it whole every time, as they already do for memory that is not the runtime's. That costs copy time but no fault can reach Rosetta. `BAREMETAL_FAULT_TRACKING=1` turns tracking back on to test a newer Rosetta, and `0` turns it off anywhere.
-
-
-The game's executable holds 1130 masked stores (789 `vpmaskmovd`, 160 `vpmaskmovq`, 180 `vmaskmovps` and 1 `vmaskmovpd`), which `baremetal` reports at start-up. `BAREMETAL_PATCH_MASKED=all` (or a comma list of hex RVAs) rewrites each one at load time as a jump to a small trampoline that does the same stores one lane at a time with plain `mov`s, which Rosetta can resume after a fault (`baremetal-loader/src/masked.rs`). With that, `BAREMETAL_FAULT_TRACKING=1` can be tried under Rosetta, so copies of title memory no longer have to be taken whole (about 129 GB per frame once the world streams in, #50). Both switches are off by default until runs with the game confirm them. The scan reads bytes, so a rare false match could be patched with `all`, and naming RVAs avoids that. Run 11 in #50 showed that `vcvtps2ph` stores to memory hang Rosetta the same way, so the scan and the patch also cover `vcvtps2ph`, `vextractf128` and `vextracti128` stores. Those are redone into the stack and then copied out with plain `mov`s. With the masked stores patched, copies during loading fell from 158.7 MB to 0.7 MB per frame and frames from 125.7 ms to 38.3 ms.
+The game's executable holds 1130 masked stores (789 `vpmaskmovd`, 160 `vpmaskmovq`, 180 `vmaskmovps` and 1 `vmaskmovpd`), which `baremetal` reports at start-up. `BAREMETAL_PATCH_MASKED=all` (or a comma list of hex RVAs) rewrites each one at load time as a jump to a small trampoline that does the same stores one lane at a time with plain `mov`s, which Rosetta can resume after a fault (`baremetal-loader/src/masked.rs`). `BAREMETAL_PATCH_MASKED` is off by default until runs with the game confirm it. The scan reads bytes, so a rare false match could be patched with `all`, and naming RVAs avoids that. Run 11 in #50 showed that `vcvtps2ph` stores to memory hang Rosetta the same way, so the scan and the patch also cover `vcvtps2ph`, `vextractf128` and `vextracti128` stores. Those are redone into the stack and then copied out with plain `mov`s.

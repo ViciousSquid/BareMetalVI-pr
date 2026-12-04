@@ -7,7 +7,7 @@
 mod common;
 
 use common::*;
-use baremetal_metal::backend::{ComputeBackend, Dispatch, Heaps, RootArgs};
+use baremetal_metal::backend::{BarrierBefore, ComputeBackend, Dispatch, Heaps, RootArgs};
 use baremetal_metal::metal::Metal;
 use baremetal_metal::resources::*;
 
@@ -132,7 +132,7 @@ impl<'a> Scene<'a> {
         }
     }
 
-    fn pass<'b>(&'b self, draws: Vec<Draw<'b, Metal>>, clear: [f32; 4]) -> Pass<'b, Metal> {
+    fn pass<'b>(&'b self, draws: Vec<Draw<'b, Metal>>, clear: [f64; 4]) -> Pass<'b, Metal> {
         Pass::Render(RenderPass {
             color: vec![ColorTarget {
                 texture: &self.color,
@@ -277,11 +277,12 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
             sampler: Some(&s.smp),
         },
         heap_access: Default::default(),
+        root_heap_views: None,
         groups: [W / 4, W / 4, 1],
         threads_per_group: [4, 4, 1],
         indirect: None,
         count: None,
-        barrier_before: false,
+        barrier_before: BarrierBefore::None,
     }];
     s.submit(&[
         s.pass(vec![quad, tri], [0.0, 0.0, 0.0, 1.0]),

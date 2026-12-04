@@ -11,9 +11,20 @@
 //! - an allocation no entry names any more stays owned by its slab slot until
 //!   [`Dense::finish_commit`], which the caller runs only after the set was published, so a
 //!   pending removal always names a live object and its address cannot be reused meanwhile.
-use std::collections::HashMap;
+use baremetal_core::fast_hash::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const PAGE: usize = 4096;
+
+/// Pages and their bytes made by every live heap (`BAREMETAL_TRACE_MEMORY`).
+static PAGES: AtomicUsize = AtomicUsize::new(0);
+static PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The pages all live dense heaps have made, and their bytes.
+#[cfg(target_os = "macos")]
+pub(crate) fn pages_live() -> (usize, usize) {
+    (PAGES.load(Relaxed), PAGE_BYTES.load(Relaxed))
+}
 /// Allocations remembered without hashing: the pools a ring heap's fresh entries alternate over.
 const RECENT: usize = 4;
 
@@ -62,6 +73,14 @@ pub(crate) struct Dense<R, V> {
     keep_retired: bool,
 }
 
+impl<R, V> Drop for Dense<R, V> {
+    fn drop(&mut self) {
+        let bytes: usize = self.pages.iter().flatten().map(|p| std::mem::size_of_val(&**p)).sum();
+        PAGES.fetch_sub(self.pages_made(), Relaxed);
+        PAGE_BYTES.fetch_sub(bytes, Relaxed);
+    }
+}
+
 impl<R, V> Dense<R, V> {
     pub fn new(len: usize, keep_retired: bool) -> Self {
         Self {
@@ -69,7 +88,7 @@ impl<R, V> Dense<R, V> {
             len,
             allocations: vec![None],
             free: Vec::new(),
-            ids: HashMap::new(),
+            ids: HashMap::default(),
             recent: [0; RECENT],
             entries: 0,
             typed: 0,
@@ -117,6 +136,8 @@ impl<R, V> Dense<R, V> {
         self.allocations.iter().flatten().filter(|a| a.count != 0).map(|a| (a.key, a.count, &a.resource))
     }
 
+    /// The pages of slots this heap has made.
+    pub fn pages_made(&self) -> usize { self.pages.iter().flatten().count() }
     pub fn entries(&self) -> usize { self.entries }
     pub fn typed(&self) -> usize { self.typed }
     pub fn live(&self) -> usize { self.live }
@@ -180,7 +201,10 @@ impl<R, V> Dense<R, V> {
         if page.is_none() {
             if key.is_none() { return Change::default(); }
             let first = index - index % PAGE;
-            *page = Some((0..PAGE.min(self.len - first)).map(|_| Slot { allocation: 0, view: None }).collect());
+            let made: Box<[Slot<V>]> = (0..PAGE.min(self.len - first)).map(|_| Slot { allocation: 0, view: None }).collect();
+            PAGES.fetch_add(1, Relaxed);
+            PAGE_BYTES.fetch_add(std::mem::size_of_val(&*made), Relaxed);
+            *page = Some(made);
         }
         let old_id = page.as_ref().expect("made")[index % PAGE].allocation;
         let old_key = self.allocations[old_id as usize].as_ref().map(|a| a.key);
@@ -284,10 +308,18 @@ impl<R, V> Dense<R, V> {
 mod tests {
     use super::*;
     use crate::residency::{reconcile, replace};
-    use std::{collections::HashSet, rc::Rc};
+    use std::{collections::{HashMap, HashSet}, rc::Rc};
 
     /// The old maps and the dense state under the same random writes: counts after every write,
     /// the adds and removes of every commit, and the committed membership.
+    #[test]
+    fn pages_made_counts_pages_with_an_entry() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(10 * PAGE, false);
+        assert_eq!(dense.pages_made(), 0);
+        dense.set(7 * PAGE + 3, Some(1), || Rc::new(1), None);
+        assert_eq!(dense.pages_made(), 1);
+    }
+
     #[test]
     fn random_sequences_match_old_maps_and_retain_through_commit() {
         const SLOTS: usize = 8195;

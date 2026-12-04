@@ -11,6 +11,48 @@ use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
 use crate::{io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
+
+#[test]
+fn masked_thread_zero_still_initializes_lds_with_the_experiment() {
+    let words = [
+        0x7DAA_0080, // v_cmpx_ne_u32 exec, 0, v0 (thread zero leaves EXEC)
+        0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0 (no lane is selected)
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0287, // v_mov_b32 v2, 7
+        0xD834_0008, 0x0000_0201, // ds_write_b32 v1, v2 offset:8
+        S_ENDPGM,
+    ];
+    let before = lowered(&words, 8, true, true).unwrap();
+    let options = super::Options { lds_first_init: true, ..Default::default() };
+    let after = lowered_with(&words, 8, true, true, options).unwrap();
+    assert_ne!(before.dxil, after.dxil);
+    assert_eq!(after.values.unwrap().run(8, &[], false).lds_writes, [(0, 2)]);
+
+    let mut invalid = words;
+    invalid[4] = 0xD834_0200; // first byte beyond declared LDS
+    let out = lowered_with(&invalid, 8, true, true, options).unwrap();
+    assert!(out.values.unwrap().run(8, &[], false).lds_writes.is_empty());
+}
+
+#[test]
+fn split_wave_loop_exit_is_voted_on_only_with_the_experiment() {
+    let words = [
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x7DAA_0280, // loop: v_cmpx_ne_u32 exec, 0, v1
+        0x4A02_02C1, // v_add_nc_u32 v1, -1, v1
+        0xBF89_FFFD, // s_cbranch_execnz loop
+        0xD8D4_041F, 0x0300_0001, // ds_swizzle_b32 v3, v1 offset:0x41f
+        S_ENDPGM,
+    ];
+    let before = lowered(&words, 64, false, true).unwrap();
+    let options = super::Options { wide_loop_exits: true, ..Default::default() };
+    let after = lowered_with(&words, 64, false, true, options).unwrap();
+    assert_eq!(before.host_loop_votes, 0);
+    assert_eq!(after.host_loop_votes, 1);
+    assert_eq!(after.wave_size, Some(32));
+    assert_eq!(lowered_with(&words, 64, false, false, options).unwrap().host_loop_votes, 0);
+}
+
 /// `s_cbranch_execz` and `s_cbranch_scc1` over the next `words` words.
 const fn skip_execz(words: u32) -> u32 {
     0xBF88_0000 | words
@@ -104,6 +146,16 @@ fn lowered(
     lds: bool,
     wave32_host: bool,
 ) -> Result<Lowered, crate::ShaderError> {
+    lowered_with(words, lanes, lds, wave32_host, super::Options::default())
+}
+
+fn lowered_with(
+    words: &[u32],
+    lanes: u32,
+    lds: bool,
+    wave32_host: bool,
+    options: super::Options,
+) -> Result<Lowered, crate::ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
@@ -120,7 +172,7 @@ fn lowered(
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
-    let l = lower::lower(&Parts {
+    let l = lower::lower_graphics_pruned(&Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -135,11 +187,13 @@ fn lowered(
         narrow_waves: false,
         wave32_host,
         zero_copy_memory: false,
+        volume_uav_range: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
         view_marks: false,
-    })?;
+    }, false, None, options)?;
     // BAREMETAL_DUMP_DXIL=<dir>: keep the containers, to run Apple's converter on.
     if let (Some(dir), true) = (std::env::var_os("BAREMETAL_DUMP_DXIL"), wave32_host) {
         let hash = words.iter().fold(0u32, |h, w| h.rotate_left(5) ^ w);
@@ -181,9 +235,11 @@ fn lowered_ir(p: &ir::Program, st: &structure::Structured, lanes: u32) -> Result
         narrow_waves: false,
         wave32_host: true,
         zero_copy_memory: false,
+        volume_uav_range: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
         view_marks: false,
     })
 }
@@ -396,7 +452,6 @@ fn a_barrier_block_behind_a_first_lane_branch_is_no_exchange_site() {
 }
 
 #[test]
-#[ignore = "open on dev: e3d3ce69 (land/prs-2) expects a refusal where a write in the read's phase follows the read; with PR 437's lowering one such program lowers"]
 fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
     // Two console waves (no lockstep). After a barrier, every lane reads LDS word 0 and branches
     // on its first lane; the branch skips a block holding a barrier and a lane read across the
@@ -409,7 +464,7 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
     const BARRIER: u32 = 0xBF8A_0000;
     // `sibling`: a branch (on a scalar) to a path that runs it and ends, right after the barrier,
     // or (`own_barrier`) right before it, the path then passing a barrier of its own first.
-    let program = |after_barrier: &[u32], in_block: &[u32], sibling: &[u32], own_barrier: bool| {
+    let words = |after_barrier: &[u32], in_block: &[u32], sibling: &[u32], own_barrier: bool| {
         let mut w = vec![
             0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
             0x7E10_0280, // v_mov_b32_e32 v8, 0
@@ -467,7 +522,10 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
             w.extend(sibling);
             w.push(S_ENDPGM);
         }
-        lowered(&w, 128, true, true)
+        w
+    };
+    let program = |after_barrier: &[u32], in_block: &[u32], sibling: &[u32], own_barrier: bool| {
+        lowered(&words(after_barrier, in_block, sibling, own_barrier), 128, true, true)
     };
     let refused = |r: Result<Lowered, crate::ShaderError>| match r {
         Err(crate::ShaderError::Unsupported { what, .. }) => what == lower::UNPROVED_TITLE_BARRIER,
@@ -477,7 +535,19 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
     assert!(accepted(program(&[], &[], &[], false)));
     // A write to another word in the same phase changes nothing.
     assert!(accepted(program(&[], &WORD_1, &[], false)));
-    assert!(accepted(program(&[], &[], &WORD_1, false)));
+    // The LDS proof can distinguish sibling writes even when the scheduler refuses both
+    // programs because the sibling exit bypasses the second title barrier.
+    for (sibling, stable) in [(WORD_0, false), (WORD_1, true)] {
+        let code: Vec<_> = words(&[], &[], &sibling, false)
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let p = ir::build(&code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let cs = ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads: [128, 1, 1] };
+        assert_eq!(!lower::barrier_reads(&p, &st, &cs).is_empty(), stable);
+        assert!(refused(program(&[], &[], &sibling, false)));
+    }
     // A write to the word in an earlier phase (the cullers' flag, ORed in before the barrier).
     let earlier = [OR_WORD_0[0], OR_WORD_0[1], 0xBF8C_C07F, BARRIER];
     assert!(accepted(program(&earlier, &[], &[], false)));
@@ -488,9 +558,7 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
         assert!(refused(program(&in_block, &[], &[], false)));
         assert!(refused(program(&[], &in_block, &[], false)));
     }
-    // Another wave that passes the barrier on a path without the read, or a barrier instruction
-    // of its own, writes the word and ends early.
-    assert!(refused(program(&[], &[], &WORD_0, false)));
+    // Another wave that passes a barrier instruction of its own writes the word and ends early.
     assert!(refused(program(&[], &[], &WORD_0, true)));
     assert!(accepted(program(&[], &[], &WORD_1, true)));
 }
@@ -529,6 +597,36 @@ fn a_whole_wave_sum_combines_the_two_halves() {
     assert_eq!(l.wave_size, Some(32));
     // Whatever the section leaves is one reduction: write, barrier, read, barrier.
     assert_eq!(l.barriers, 2);
+}
+
+#[test]
+fn a_local_light_mask_union_has_no_cross_half_exchange() {
+    let mut words = REDUCE.to_vec();
+    for word in &mut words {
+        *word = match *word {
+            0x4A02_02FA => 0x3802_02FA, // v_or_b32_dpp
+            0x4A02_0501 => 0x3802_0501, // v_or_b32_e32
+            0xD525_0003 => 0xD51C_0003, // v_or_b32_e64
+            _ => *word,
+        };
+    }
+    let full = lowered(&words, 64, false, true).unwrap();
+    let local = lowered_with(
+        &words,
+        64,
+        false,
+        true,
+        super::Options {
+            particle_local_waves: true,
+            ..Default::default()
+        },
+    ).unwrap();
+
+    assert_eq!(local.wave_size, Some(32));
+    assert!(full.exchanges);
+    assert_eq!(full.barriers, 2);
+    assert!(!local.exchanges);
+    assert_eq!(local.barriers, 0);
 }
 
 /// [`REDUCE`] with `v_mul_f32` and 1.0 in the lanes off: a product, which the

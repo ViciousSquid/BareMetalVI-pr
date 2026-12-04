@@ -1,5 +1,5 @@
 //! The recompiler's existing end-to-end input (`tests/fixtures/testpe.c`, 18 exports) run natively in an arm64
-//! process through the host: the lifted code in a dylib, the image mapped by `baremetal-rt`, no Rosetta. The
+//! process through the host: the lifted code in a dylib, the image mapped by `baremetal-rt`. The
 //! expected values are computed here in Rust (the recompiler's own `tests/e2e.rs` already proves the lifted
 //! code equal to the x86-64 original under Rosetta for 7,200 random calls).
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]

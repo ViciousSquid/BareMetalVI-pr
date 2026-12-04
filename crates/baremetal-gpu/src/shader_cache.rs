@@ -227,8 +227,7 @@ pub fn counts() -> (u64, u64) {
 /// the compiler), the entry's encoding (this file's text) and the
 /// translation settings: the loop limit, which a diagnostics build can
 /// change at run time, and the translator's environment switches
-/// (`baremetal_shader::emit::TRANSLATION_SWITCHES`: `BAREMETAL_DEBUG_*`,
-/// `BAREMETAL_NO_LOCKSTEP`).
+/// ([`baremetal_shader::emit::TRANSLATION_SWITCHES`]).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -298,21 +297,6 @@ fn narrow_waves() -> bool {
     })
 }
 
-/// Whether this runs under Wine (on a Mac: D3DMetal's D3D12).
-#[cfg(windows)]
-pub(crate) fn under_wine() -> bool {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    // SAFETY: ntdll is always loaded; both names end with a NUL.
-    unsafe {
-        GetProcAddress(
-            GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
-            c"wine_get_version".as_ptr().cast(),
-        )
-    }
-    .is_some()
-}
-
-#[cfg(not(windows))]
 pub(crate) fn under_wine() -> bool {
     false
 }
@@ -347,6 +331,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     // Under Wine (D3DMetal), 64-bit image atomics run under locks: its own
     // leave the texels untouched (`emit`, "Atomic locks").
     let options = baremetal_shader::emit::Options {
+        volume_uav_range: false,
+        frame_seconds_at: None,
         view_marks: true,
         atomic_locks: atomic_locks(),
         bias_as_gradients: bias_as_gradients(),
@@ -360,12 +346,22 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
+        shadow_occlusion: false,
+        particle_local_waves: false,
         // Multi-wave lowerings are for a 32-lane host only.
         no_if_convert: false,
         no_sync_loops: false,
         no_comm_waves: false,
         // An A/B of the native host's barrier forms (#323).
         barrier_fence: baremetal_shader::emit::BarrierFence::Translator,
+        lds_bounds: false,
+        lds_first_init: false,
+        wide_loop_exits: false,
+        water_tile_lighting: false,
+        quad_sample_mask: false,
+        // Native 16-bit multiply-adds are measured on the Metal host only (#708).
+        native_f16: false,
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,
@@ -430,7 +426,7 @@ fn cached(
                 break;
             }
         };
-        if let Some(shader) = crate::read_file(&path).ok().and_then(|b| decode(unseal(&b)?)) {
+        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(unseal(&b)?)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
             let (counter, what) = if hit {
                 (&HITS, "from the cache")

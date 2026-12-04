@@ -14,16 +14,10 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 use opus_pure::OpusDecoder;
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 // The native macOS host's own events: the title waits on the handle through
 // `host_posix`'s `WaitForSingleObject`.
-#[cfg(not(windows))]
 use crate::host_posix::{CloseHandle, CreateEventW, SetEvent};
-#[cfg(not(windows))]
 type HANDLE = *mut c_void;
 
 use super::xasync::E_INVALIDARG;
@@ -440,7 +434,6 @@ mod tests {
     }
 
     /// The result event is a handle the title waits on: ours on both hosts.
-    #[cfg(not(windows))]
     #[test]
     fn a_result_signals_the_connections_event() {
         use crate::host_posix::WaitForSingleObject;

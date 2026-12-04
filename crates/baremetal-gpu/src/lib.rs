@@ -16,78 +16,39 @@
 //! libraries recording into title lists. Planned:
 //! `present` (swap chain).
 
-#[cfg(windows)]
-mod bindless;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod capture;
 pub mod clock;
-#[cfg(windows)]
-#[cfg(windows)]
-mod composite;
-#[cfg(windows)]
-mod compute;
 pub mod console;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod copystat;
 pub mod descriptor;
 pub mod device;
-#[cfg(windows)]
-mod draw;
 pub mod dxgi;
-#[cfg(windows)]
-pub mod external;
 pub mod fence;
 pub mod frame;
 mod hold;
-#[cfg(windows)]
-mod host;
-#[cfg(windows)]
-mod indirect;
 pub mod kit;
 mod linked_cache;
 pub mod list;
-#[cfg(windows)]
-mod memory;
 pub mod object;
 pub mod pipeline;
-#[cfg(windows)]
-mod placement;
-#[cfg(windows)]
-mod primitive;
 pub mod query;
 pub mod queue;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 mod ranges;
 pub mod resource;
 pub mod root;
 pub mod root_trace;
 mod rootser;
 mod sampler;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub mod shader_cache;
 #[cfg(target_os = "macos")]
 mod prewarm;
-#[cfg(windows)]
-mod shadow;
 pub mod signature;
 mod switch;
 #[cfg(target_os = "macos")]
 mod variant;
 pub mod native;
-#[cfg(windows)]
-mod tdr;
-#[cfg(windows)]
-mod texture;
-#[cfg(windows)]
-mod twin;
-#[cfg(windows)]
-mod watch;
 
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use copystat::CountingAlloc;
-#[cfg(windows)]
-pub use host::on_failure;
 /// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::gfx::stop_gpu;
@@ -101,58 +62,3 @@ pub use baremetal_metal::save_pipeline_archives;
 pub use baremetal_metal::present::{
     first_window_drawable_presented, set_window_hidden, watch_first_window_drawable,
 };
-#[cfg(windows)]
-pub use watch::{
-    Writing as KernelWrite, fault_tracking, title_memory_aliased, title_memory_remapped,
-    writing as kernel_will_write,
-};
-
-/// A whole file, read without asking for its size or other metadata.
-/// `std::fs::read` and `read_to_end` call `File::metadata()`, which Wine
-/// answers with `NtQueryVolumeInformationFile`: an ioctl to its mount
-/// manager whose completion runs as a system APC inside Wine's virtual
-/// memory lock. Under Rosetta a thread was paused there by SIGUSR1 with
-/// the lock held, and every other thread then waited on it for good (#50).
-/// The shader cache read files this way on the pipeline workers.
-pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut out = Vec::new();
-    let mut chunk = vec![0u8; 1 << 16];
-    loop {
-        match file.read(&mut chunk) {
-            Ok(0) => return Ok(out),
-            Ok(n) => out.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Makes folder `dir` and its parents unless it is there. Not
-/// `std::fs::create_dir_all` alone, which on a folder that is there asks for
-/// its metadata (`Path::is_dir`): the same mount manager call as in
-/// [`read_file`]. The pipeline library makes its folder at every save, on
-/// the pipeline workers.
-pub fn make_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::create_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir),
-        made => made,
-    }
-}
-
-#[cfg(test)]
-mod read_file_tests {
-    #[test]
-    fn whole_files_come_back_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        for len in [0usize, 1, 65_535, 65_536, 65_537, 300_000] {
-            let path = dir.path().join(format!("f{len}"));
-            let data: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
-            std::fs::write(&path, &data).unwrap();
-            assert_eq!(super::read_file(&path).unwrap(), data, "{len} bytes");
-        }
-        assert!(super::read_file(&dir.path().join("missing")).is_err());
-    }
-}

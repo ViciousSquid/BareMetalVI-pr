@@ -193,7 +193,7 @@ fn cached_in(
                 break;
             }
         };
-        if let Some(decoded) = crate::read_file(&path).ok().and_then(|b| decode(unseal(&b)?)) {
+        if let Some(decoded) = std::fs::read(&path).ok().and_then(|b| decode(unseal(&b)?)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
             return (decoded, hit);
         }

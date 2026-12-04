@@ -111,61 +111,6 @@ extern "system" fn launch_uri(_: This, _user: *const c_void, uri: *const c_char)
     NOT_SUPPORTED
 }
 
-/// A deferral keeps the host display on, as on the console, through a
-/// power request; the handle is that request.
-#[cfg(windows)]
-extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
-    use windows_sys::Win32::System::Power::{
-        PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest,
-    };
-    use windows_sys::Win32::System::Threading::{
-        POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
-    };
-    if out.is_null() {
-        return super::xasync::E_INVALIDARG;
-    }
-    let mut reason: Vec<u16> = "Title display deferral\0".encode_utf16().collect();
-    let mut context = REASON_CONTEXT {
-        Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
-        ..Default::default()
-    };
-    context.Reason.SimpleReasonString = reason.as_mut_ptr();
-    // SAFETY: a valid context; the string is copied by the call.
-    let request = unsafe { PowerCreateRequest(&context) };
-    if request as isize == -1 {
-        return last_error();
-    }
-    // SAFETY: the request we just created.
-    if unsafe { PowerSetRequest(request, PowerRequestDisplayRequired) } == 0 {
-        let hr = last_error();
-        // SAFETY: as above; not handed out.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(request) };
-        return hr;
-    }
-    put(out, request)
-}
-
-#[cfg(windows)]
-extern "system" fn close_deferral(_: This, handle: *mut c_void) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Power::{PowerClearRequest, PowerRequestDisplayRequired};
-    if !handle.is_null() {
-        // SAFETY: a request from `acquire_deferral`.
-        unsafe {
-            PowerClearRequest(handle, PowerRequestDisplayRequired);
-            CloseHandle(handle);
-        }
-    }
-}
-
-#[cfg(windows)]
-fn last_error() -> HRESULT {
-    // SAFETY: no preconditions.
-    let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-    (0x8007_0000 | (code & 0xffff)) as i32
-}
-
-#[cfg(not(windows))]
 extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return super::xasync::E_INVALIDARG;
@@ -174,7 +119,6 @@ extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
     NOT_SUPPORTED
 }
 
-#[cfg(not(windows))]
 extern "system" fn close_deferral(_: This, _handle: *mut c_void) {}
 
 // shortcut: screenshots fail as if capture were unavailable. Taking one needs
@@ -232,11 +176,6 @@ mod tests {
         );
         let mut handle = std::ptr::dangling_mut::<c_void>();
         match method::<Acquire>(&SHELL_OBJECT, 0x20)(&SHELL_OBJECT, &mut handle) {
-            #[cfg(windows)]
-            crate::modules::xgameruntime::S_OK => {
-                assert!(!handle.is_null());
-                method::<Close>(&SHELL_OBJECT, 0x28)(&SHELL_OBJECT, handle);
-            }
             // Non-Windows hosts (and some Windows hosts) report display deferrals unsupported.
             NOT_SUPPORTED => {
                 assert!(handle.is_null());

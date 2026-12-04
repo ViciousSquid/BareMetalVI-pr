@@ -11,6 +11,7 @@ publish.workspace = true
 baremetal-core.workspace = true
 baremetal-pe.workspace = true
 baremetal-loader.workspace = true
+baremetal-platform.workspace = true
 baremetal-hle.workspace = true
 baremetal-gpu.workspace = true
 baremetal-shader = { workspace = true, features = ["host"] }

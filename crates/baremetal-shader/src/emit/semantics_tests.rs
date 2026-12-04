@@ -297,9 +297,11 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
         view_marks: false,
     })
     .map_err(e)?;

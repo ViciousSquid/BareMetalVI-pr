@@ -10,7 +10,7 @@
 //! `extern "efiapi"` function in `src/` and writes the strings into a table keyed by source file and
 //! function name; [`fn_addr!`] is what the lookup tables write instead of `f as *const () as usize`, and
 //! records the string under the address ([`sig_of`]). The same functions are `extern "efiapi"` where floats
-//! must arrive in the Windows registers on x86-64 (Rosetta host) and plain C on arm64, where the signature
+//! must arrive in the Windows registers on x86-64 and plain C on arm64, where the signature
 //! string does the remapping.
 //!
 //! A function that appears in a lookup table (`fn_addr!`) has its signature recorded by address. Method tables
@@ -239,7 +239,7 @@ pub use derived::{declared, declared_at, note, record, sig_of, symbol_at, symbol
 #[cfg(target_arch = "aarch64")]
 pub const METHOD_SIG: &str = "iiiiiiiiiiiiiiii>i";
 
-/// Elsewhere the address is all there is (x86-64 hosts need no signature).
+/// Elsewhere the address is all there is (the Windows host needs no signature).
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
 pub fn note(_file: &str, _name: &str, address: usize) -> usize {

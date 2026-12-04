@@ -307,7 +307,7 @@ impl<S> Held<S> {
     /// The queues still holding work (the Windows path's report; the native path uses
     /// [`Self::holds`]): (queue, items, how long the head
     /// waited, the head's waits that do not hold).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn blocked(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<(usize, usize, Duration, Vec<ValueWait>)> {
         self.queues
             .iter()
@@ -320,6 +320,14 @@ impl<S> Held<S> {
                 Some((*q, items.len(), since.elapsed(), unmet))
             })
             .collect()
+    }
+
+    /// Memory-value waits and ordered actions can progress without a Metal completion.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_polling_head(&self) -> bool {
+        self.queues.iter().any(|(_, items)| {
+            items.front().is_some_and(|(item, _, _)| !matches!(item, Item::FenceWait(..)))
+        })
     }
 
     /// Whether no queue holds anything.
@@ -345,7 +353,7 @@ impl<S> Held<S> {
     // shortcut: a safety valve against waits nothing will satisfy (a write
     // we do not emulate), which would hold the title's fences back until
     // its 30 s watchdog ends the run; remove once runs show it never fires.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn force_older_than(&mut self, limit: Duration) -> Vec<(usize, Vec<ValueWait>)> {
         let mut forced = Vec::new();
         for (q, items) in &mut self.queues {
@@ -398,6 +406,18 @@ mod tests {
             true
         };
         held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_head_that_can_progress_without_a_fence_needs_short_polling() {
+        let mut held = Held::new();
+        assert!(!held.has_polling_head());
+        held.push(1, Item::FenceWait(1, 5));
+        held.push(1, Item::Segment((), Vec::new()));
+        assert!(!held.has_polling_head(), "the segment waits behind the fence");
+        held.push(2, Item::Signal(10, 0));
+        assert!(held.has_polling_head(), "an ordered action can retry without GPU completion");
     }
 
     #[test]

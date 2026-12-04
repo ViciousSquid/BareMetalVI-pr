@@ -1,6 +1,5 @@
-//! The same checks run against both implementations: natively on macOS
-//! (`cargo test`) and under Wine (`tools/macos/test-wine.sh -p baremetal-platform`).
-#![cfg(any(windows, target_os = "macos"))]
+//! The platform seam's checks, run natively on macOS (`cargo test`).
+#![cfg(target_os = "macos")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -98,8 +97,6 @@ fn a_page_pool_maps_at_several_addresses() {
         let (free, d) = (0..8)
             .find_map(|_| {
                 let free = mem::reserve(None, 4 * g).unwrap();
-                #[cfg(windows)]
-                mem::release(free, 4 * g).unwrap();
                 let d = pool.map(0, 4 * g, Some(free as usize), Protect::READ_WRITE);
                 d.ok().map(|d| (free, d))
             })
@@ -424,5 +421,8 @@ fn next_region_finds_the_following_mapping() {
         assert!(inside.base <= p as usize && inside.base + inside.len >= p as usize + 2 * g);
         mem::release(p, 2 * g).unwrap();
     }
-    assert!(mem::footprint() > 0);
+    let now = mem::footprint();
+    assert!(now > 0);
+    // The kernel's lifetime maximum, read after: never below a footprint seen before it.
+    assert!(mem::footprint_peak() >= now);
 }

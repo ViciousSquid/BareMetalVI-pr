@@ -197,7 +197,7 @@ impl Slow {
     }
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 pub(super) fn dead_zone_for_tests(zone: f32) -> Slow {
     Slow {
         dead_zone: zone,
